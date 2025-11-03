@@ -175,10 +175,194 @@ pub fn translate_create_materialized_view(
 
     // Add the DBSP state table to sqlite_master (required for materialized views)
     // Include the version number in the table name
-    let dbsp_table_name = ast::Name::exact(format!(
-        "{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{normalized_view_name}"
-    ));
+    let dbsp_table_name_str =
+        format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{normalized_view_name}");
+    let dbsp_table_name = ast::Name::exact(dbsp_table_name_str.clone());
     let dbsp_table_ident = dbsp_table_name.as_ident();
+
+    // Always emit cleanup code for DBSP state table (if it exists)
+    // We can't rely on resolver.schema during translation because it might be stale
+    // Instead, we check sqlite_schema during execution and clean up if needed
+    tracing::debug!(
+        "translate_create_materialized_view: Emitting cleanup code for DBSP table: {}",
+        dbsp_table_name_str
+    );
+
+    // Try to get table info from in-memory schema for btree root (if available)
+    // But we'll still emit runtime cleanup code regardless
+    let maybe_existing_dbsp_table = resolver.schema().get_table(&dbsp_table_name_str);
+
+    if maybe_existing_dbsp_table.is_some() {
+        tracing::warn!(
+            "translate_create_materialized_view: Found existing DBSP table {} in in-memory schema, will clean up",
+            dbsp_table_name_str
+        );
+    } else {
+        tracing::debug!(
+            "translate_create_materialized_view: DBSP table {} not in in-memory schema, but will check sqlite_schema at runtime",
+            dbsp_table_name_str
+        );
+    }
+
+    // Emit cleanup code that checks sqlite_schema at runtime
+    // This handles cases where the in-memory schema is stale
+
+    // If we have btree info from in-memory schema, destroy btrees first
+    // (This is optional - the sqlite_schema cleanup below will handle it if btree info is stale)
+    if let Some(existing_dbsp_table) = maybe_existing_dbsp_table {
+        // Destroy the DBSP table btree if it exists
+        if let Some(btree_table) = existing_dbsp_table.btree() {
+            program.emit_insn(Insn::Destroy {
+                db: 0,
+                root: btree_table.root_page,
+                former_root_reg: 0, // No autovacuum
+                is_temp: 0,
+            });
+        }
+
+        // Destroy DBSP indexes
+        let dbsp_indexes: Vec<_> = resolver
+            .schema()
+            .get_indices(&dbsp_table_name_str)
+            .collect();
+        for index in dbsp_indexes {
+            program.emit_insn(Insn::Destroy {
+                db: 0,
+                root: index.root_page,
+                former_root_reg: 0, // No autovacuum
+                is_temp: 0,
+            });
+        }
+    }
+
+    // Always emit cleanup code that checks sqlite_schema at runtime
+    // This ensures we clean up even if in-memory schema is stale
+    // Delete DBSP table and index entries from sqlite_schema
+    // We need to iterate through sqlite_schema and delete matching entries
+    let dbsp_table_name_reg = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        dest: dbsp_table_name_reg,
+        value: dbsp_table_name_str.clone(),
+    });
+    let dbsp_index_name_prefix = format!(
+        "{}{}_1",
+        PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX, &dbsp_table_name_str
+    );
+    let dbsp_index_name_reg = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        dest: dbsp_index_name_reg,
+        value: dbsp_index_name_prefix.clone(),
+    });
+    let table_type_reg = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        dest: table_type_reg,
+        value: "table".to_string(),
+    });
+    let index_type_reg = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        dest: index_type_reg,
+        value: "index".to_string(),
+    });
+
+    let dbsp_cleanup_end_label = program.allocate_label();
+    let dbsp_cleanup_loop_label = program.allocate_label();
+    let dbsp_rowid_reg = program.alloc_register();
+    let dbsp_col0_reg = program.alloc_register();
+    let dbsp_col1_reg = program.alloc_register();
+
+    program.emit_insn(Insn::Rewind {
+        cursor_id: sqlite_schema_cursor_id,
+        pc_if_empty: dbsp_cleanup_end_label,
+    });
+    program.preassign_label_to_next_insn(dbsp_cleanup_loop_label);
+
+    program.emit_column_or_rowid(sqlite_schema_cursor_id, 0, dbsp_col0_reg);
+    program.emit_column_or_rowid(sqlite_schema_cursor_id, 1, dbsp_col1_reg);
+
+    let dbsp_skip_delete_label = program.allocate_label();
+    let dbsp_check_index_label = program.allocate_label();
+
+    // Check if this is the DBSP table entry
+    program.emit_insn(Insn::Ne {
+        lhs: dbsp_col0_reg,
+        rhs: table_type_reg,
+        target_pc: dbsp_check_index_label,
+        flags: CmpInsFlags::default(),
+        collation: program.curr_collation(),
+    });
+    program.emit_insn(Insn::Ne {
+        lhs: dbsp_col1_reg,
+        rhs: dbsp_table_name_reg,
+        target_pc: dbsp_check_index_label,
+        flags: CmpInsFlags::default(),
+        collation: program.curr_collation(),
+    });
+    // Matches DBSP table - delete it
+    program.emit_insn(Insn::RowId {
+        cursor_id: sqlite_schema_cursor_id,
+        dest: dbsp_rowid_reg,
+    });
+    program.emit_insn(Insn::Delete {
+        cursor_id: sqlite_schema_cursor_id,
+        table_name: "sqlite_schema".to_string(),
+        is_part_of_update: false,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: dbsp_skip_delete_label,
+    });
+
+    // Check if this is the DBSP index entry
+    program.preassign_label_to_next_insn(dbsp_check_index_label);
+    program.emit_insn(Insn::Ne {
+        lhs: dbsp_col0_reg,
+        rhs: index_type_reg,
+        target_pc: dbsp_skip_delete_label,
+        flags: CmpInsFlags::default(),
+        collation: program.curr_collation(),
+    });
+    program.emit_insn(Insn::Ne {
+        lhs: dbsp_col1_reg,
+        rhs: dbsp_index_name_reg,
+        target_pc: dbsp_skip_delete_label,
+        flags: CmpInsFlags::default(),
+        collation: program.curr_collation(),
+    });
+    // Matches DBSP index - delete it
+    program.emit_insn(Insn::RowId {
+        cursor_id: sqlite_schema_cursor_id,
+        dest: dbsp_rowid_reg,
+    });
+    program.emit_insn(Insn::Delete {
+        cursor_id: sqlite_schema_cursor_id,
+        table_name: "sqlite_schema".to_string(),
+        is_part_of_update: false,
+    });
+
+    program.preassign_label_to_next_insn(dbsp_skip_delete_label);
+    program.emit_insn(Insn::Next {
+        cursor_id: sqlite_schema_cursor_id,
+        pc_if_next: dbsp_cleanup_loop_label,
+    });
+    program.preassign_label_to_next_insn(dbsp_cleanup_end_label);
+
+    // CRITICAL: Remove the DBSP table from the in-memory schema
+    // ParseSchema only loads entries, it doesn't remove them.
+    // We need DropTable to remove the table from the in-memory schema after
+    // deleting from sqlite_schema.
+    tracing::debug!(
+        "translate_create_materialized_view: Emitting DropTable to remove DBSP table {} from in-memory schema",
+        dbsp_table_name_str
+    );
+    program.emit_insn(Insn::DropTable {
+        db: 0,
+        _p2: 0,
+        _p3: 0,
+        table_name: dbsp_table_name_str.clone(),
+    });
+    tracing::debug!(
+        "translate_create_materialized_view: Emitted cleanup code and DropTable for DBSP table {}",
+        dbsp_table_name_str
+    );
     // The element_id column uses SQLite's dynamic typing system to store different value types:
     // - For hash-based operators (joins, filters): stores INTEGER hash values or rowids
     // - For future MIN/MAX operators: stores the actual values being compared (INTEGER, REAL, TEXT, BLOB)
@@ -194,6 +378,12 @@ pub fn translate_create_materialized_view(
         )"
     );
 
+    // Emit schema entry for DBSP table
+    // The cleanup code above ensures any existing entry is removed before we get here
+    tracing::debug!(
+        "translate_create_materialized_view: Emitting schema entry for DBSP table: {}",
+        dbsp_table_name_str
+    );
     emit_schema_entry(
         program,
         resolver,
@@ -205,6 +395,10 @@ pub fn translate_create_materialized_view(
         dbsp_state_root_reg, // Root for DBSP state table
         Some(dbsp_sql),
     )?;
+    tracing::debug!(
+        "translate_create_materialized_view: Successfully emitted schema entry for DBSP table: {}",
+        dbsp_table_name_str
+    );
 
     // Create automatic primary key index for the DBSP table
     // Since the table has PRIMARY KEY (operator_id, zset_id, element_id), we need an index

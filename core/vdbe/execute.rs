@@ -16387,6 +16387,156 @@ fn maybe_transform_root_page_to_positive(mvcc_store: Option<&Arc<MvStore>>, root
     }
 }
 
+/// Notify registered change callbacks about a CDC change.
+/// This fires callbacks for table changes when CDC is enabled.
+///
+/// NOTE: Callbacks fire BEFORE the transaction commits. Changes may still be rolled back.
+/// If your use case requires guaranteed committed data, consider using a post-commit hook
+/// or polling the CDC table directly.
+pub fn op_notify_cdc_change(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> Result<InsnFunctionStepResult> {
+    let Insn::NotifyCdcChange {
+        table_name_reg,
+        change_type,
+        rowid_reg,
+        before_record_reg,
+        after_record_reg,
+    } = insn
+    else {
+        unreachable!()
+    };
+
+    // Extract table name from register - translator guarantees this is Text
+    let table_name = match &state.registers[*table_name_reg].get_value() {
+        Value::Text(t) => t.as_str().to_string(),
+        other => unreachable!(
+            "NotifyCdcChange: table_name_reg must contain Text, got {:?}",
+            other
+        ),
+    };
+
+    // Extract rowid - translator guarantees this is Integer
+    let rowid = match &state.registers[*rowid_reg].get_value() {
+        Value::Numeric(Numeric::Integer(i)) => *i,
+        other => unreachable!(
+            "NotifyCdcChange: rowid_reg must contain Integer, got {:?}",
+            other
+        ),
+    };
+
+    // Get column names from schema BEFORE acquiring callback lock (avoid lock ordering issues)
+    let column_names = program
+        .connection
+        .schema
+        .read()
+        .get_table(&table_name)
+        .map(|table| {
+            table
+                .columns()
+                .iter()
+                .filter_map(|col| col.name.clone())
+                .collect::<Vec<String>>()
+        });
+
+    // If we can't get schema, skip the callback entirely rather than using fake column names
+    let Some(column_names) = column_names else {
+        tracing::warn!(
+            "NotifyCdcChange: Could not find schema for table '{}', skipping callback",
+            table_name
+        );
+        return Ok(InsnFunctionStepResult::Done);
+    };
+
+    // Extract before record if present
+    let before_record = if *before_record_reg > 0 {
+        match &state.registers[*before_record_reg].get_value() {
+            Value::Blob(b) => Some(b.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Extract after record if present
+    let after_record = if *after_record_reg > 0 {
+        match &state.registers[*after_record_reg].get_value() {
+            Value::Blob(b) => Some(b.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Build the DatabaseChange
+    let bin_record = after_record
+        .clone()
+        .or_else(|| before_record.clone())
+        .unwrap_or_default();
+
+    // Translator guarantees change_type is one of -1, 0, 1
+    let change = match change_type {
+        1 => crate::types::DatabaseChangeType::Insert { bin_record },
+        0 => crate::types::DatabaseChangeType::Update { bin_record },
+        -1 => crate::types::DatabaseChangeType::Delete { bin_record },
+        other => unreachable!("NotifyCdcChange: invalid change_type {}", other),
+    };
+
+    let database_change = crate::types::DatabaseChange {
+        change_id: 0, // CDC table assigns the actual ID
+        change_time: 0,
+        change,
+        table_name: table_name.clone(),
+        id: rowid,
+    };
+
+    // Build the event
+    let event = crate::types::RelationChangeEvent {
+        relation_name: table_name.clone(),
+        columns: column_names,
+        changes: vec![database_change],
+    };
+
+    // Clone callbacks to avoid holding the lock during callback execution (race condition fix)
+    let callbacks_to_invoke: Vec<_> = {
+        let callbacks = program.connection.db.change_callbacks.read();
+        if callbacks.is_empty() {
+            return Ok(InsnFunctionStepResult::Done);
+        }
+        callbacks
+            .iter()
+            .filter(|(_id, filter, _callback)| {
+                filter
+                    .as_ref()
+                    .map(|f| f.contains(&table_name))
+                    .unwrap_or(true)
+            })
+            .map(|(_id, _filter, callback)| Arc::clone(callback))
+            .collect()
+    };
+    // Lock is now dropped
+
+    // Fire callbacks with panic protection to prevent unwinding through VDBE
+    for callback in callbacks_to_invoke {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(&event);
+        }));
+        if let Err(panic_info) = result {
+            tracing::error!(
+                "CDC change callback panicked for table '{}': {:?}",
+                table_name,
+                panic_info
+            );
+        }
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

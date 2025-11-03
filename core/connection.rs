@@ -4301,6 +4301,59 @@ impl Connection {
             None => Err(LimboError::InternalError("MVCC not enabled".into())),
         }
     }
+
+    /// Register a callback for changes to any relation (tables or materialized views).
+    /// The callback fires when changes are committed or when CDC records are written.
+    /// Returns a callback ID that can be used to unregister.
+    ///
+    /// The callback receives a RelationChangeEvent containing:
+    /// - relation_name: The name of the table or view
+    /// - columns: Column names in order, matching the values in DatabaseChange records
+    /// - changes: The actual row changes (inserts, updates, deletes)
+    pub fn set_change_callback<F>(&self, callback: F) -> crate::types::CallbackId
+    where
+        F: Fn(&crate::types::RelationChangeEvent) + Send + Sync + 'static,
+    {
+        let id = crate::types::CallbackId::new();
+        self.db
+            .change_callbacks
+            .write()
+            .push((id, None, Arc::new(callback)));
+        id
+    }
+
+    /// Register a callback filtered to specific relations.
+    /// The callback only fires for changes to the specified tables/views.
+    pub fn set_change_callback_for<F>(
+        &self,
+        relations: &[&str],
+        callback: F,
+    ) -> crate::types::CallbackId
+    where
+        F: Fn(&crate::types::RelationChangeEvent) + Send + Sync + 'static,
+    {
+        let id = crate::types::CallbackId::new();
+        let filter: std::collections::HashSet<String> =
+            relations.iter().map(|s| s.to_string()).collect();
+        self.db
+            .change_callbacks
+            .write()
+            .push((id, Some(filter), Arc::new(callback)));
+        id
+    }
+
+    /// Remove a specific callback by ID
+    pub fn clear_change_callback(&self, id: crate::types::CallbackId) {
+        self.db
+            .change_callbacks
+            .write()
+            .retain(|(callback_id, _, _)| *callback_id != id);
+    }
+
+    /// Clear all change callbacks (for cleanup/testing)
+    pub fn clear_all_change_callbacks(&self) {
+        self.db.change_callbacks.write().clear();
+    }
 }
 
 pub type Row = vdbe::Row;
