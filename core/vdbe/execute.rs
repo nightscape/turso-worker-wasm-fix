@@ -2032,6 +2032,7 @@ pub fn op_type_check(
                 // NULL is valid in any column without NOT NULL constraint.
                 return Ok(());
             }
+            let col_affinity = col.affinity();
             let ty_str = &col.ty_str;
             let ty_bytes = ty_str.as_bytes();
             let is_builtin_type = turso_macros::match_ignore_ascii_case!(match ty_bytes {
@@ -2046,7 +2047,29 @@ pub fn op_type_check(
                         let _applied = apply_affinity_char(reg, col_affinity);
                         let value_type = reg.get_value().value_type();
                         match_ignore_ascii_case!(match ty_bytes {
-                            b"INTEGER" | b"INT" if value_type == ValueType::Integer => {}
+                            b"INTEGER" | b"INT"
+                                if value_type == ValueType::Integer || value_type == ValueType::Float =>
+                            {
+                                if value_type == ValueType::Float {
+                                    if let Register::Value(value) = reg {
+                                        if let Value::Numeric(Numeric::Float(f)) = *value {
+                                            let i = f64::from(f) as i64;
+                                            if (i as f64) == f64::from(f) {
+                                                *value = Value::from_i64(i);
+                                            } else {
+                                                bail_constraint_error!(
+                                                    "cannot store {} value in {} column {}.{} ({})",
+                                                    value_type,
+                                                    ty_str,
+                                                    &table_reference.name,
+                                                    col.name.as_deref().unwrap_or(""),
+                                                    SQLITE_CONSTRAINT
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             b"REAL" if value_type == ValueType::Float => {}
                             b"BLOB" if value_type == ValueType::Blob => {}
                             b"TEXT" if value_type == ValueType::Text => {}
@@ -3057,6 +3080,7 @@ pub fn halt(
                 .swap(0, Ordering::AcqRel);
             if deferred_violations > 0 {
                 vtab_rollback_all(&program.connection)?;
+                program.connection.auto_commit.store(true, Ordering::SeqCst);
                 if let Some(mv_store) = mv_store.as_ref() {
                     if let Some(tx_id) = program.connection.get_mv_tx_id() {
                         mv_store.rollback_tx(tx_id, pager.clone(), &program.connection, MAIN_DB_ID);
@@ -4066,17 +4090,30 @@ pub fn op_auto_commit(
             }
         }
     } else {
-        return match &tx_op {
-            TxOp::Begin => Err(LimboError::TxError(
-                "cannot start a transaction within a transaction".to_string(),
-            )),
-            TxOp::Commit => Err(LimboError::TxError(
-                "cannot commit - no transaction is active".to_string(),
-            )),
-            TxOp::Rollback => Err(LimboError::TxError(
-                "cannot rollback - no transaction is active".to_string(),
-            )),
-        };
+        // Non-MVCC commit continuation: tx_state may still be Write even though
+        // auto_commit was already flipped to true by an earlier async-IO yield.
+        let mvcc_tx_active = conn.get_mv_tx().is_some();
+        let non_mvcc_tx_active = !matches!(conn.get_tx_state(), TransactionState::None);
+        if !mvcc_tx_active {
+            let is_commit_continuation = matches!(tx_op, TxOp::Commit) && non_mvcc_tx_active;
+            if !is_commit_continuation {
+                return match &tx_op {
+                    TxOp::Begin => Err(LimboError::TxError(
+                        "cannot start a transaction within a transaction".to_string(),
+                    )),
+                    TxOp::Commit => Err(LimboError::TxError(
+                        "cannot commit - no transaction is active".to_string(),
+                    )),
+                    TxOp::Rollback => Err(LimboError::TxError(
+                        "cannot rollback - no transaction is active".to_string(),
+                    )),
+                };
+            }
+        } else if matches!(tx_op, TxOp::Begin) {
+            return Err(LimboError::TxError(
+                "cannot use BEGIN after BEGIN CONCURRENT".to_string(),
+            ));
+        }
     }
 
     turso_debug_assert!(
