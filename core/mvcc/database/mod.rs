@@ -7263,6 +7263,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
         let mut dbsp_state_roots: HashMap<String, i64> = HashMap::default();
         let mut dbsp_state_index_roots: HashMap<String, i64> = HashMap::default();
         let mut materialized_view_info: HashMap<String, (String, i64)> = HashMap::default();
+        let mut deferred_foreign_tables: Vec<(String, String)> = Vec::new();
         let syms = connection.syms.read();
         let mv_store = connection.db.get_mv_store().clone();
 
@@ -7326,6 +7327,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                 &mut dbsp_state_index_roots,
                 &mut materialized_view_info,
                 &attached_resolver,
+                &mut deferred_foreign_tables,
             )?;
         }
         fresh.populate_indices(
@@ -7334,6 +7336,10 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             automatic_indices,
             mv_store.is_some(),
         )?;
+        // Foreign tables before matviews — matviews may reference foreign tables
+        for (name, sql) in deferred_foreign_tables {
+            fresh.populate_foreign_table(&name, &sql, &syms)?;
+        }
         fresh.populate_materialized_views(
             materialized_view_info,
             dbsp_state_roots,

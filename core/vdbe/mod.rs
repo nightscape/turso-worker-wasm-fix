@@ -1827,7 +1827,6 @@ impl Program {
 
                     // Not a rollback - proceed with processing
                     let schema = self.connection.schema.read();
-
                     // Collect materialized views - they should all have storage
                     let mut views = Vec::new();
                     let mut visited = std::collections::HashSet::new();
@@ -1842,7 +1841,6 @@ impl Program {
                         if visited.contains(&view_name) {
                             continue;
                         }
-
                         if let Some(view_mutex) = schema.get_materialized_view(&view_name) {
                             let view = view_mutex.lock();
                             let root_page = view.get_root_page();
@@ -1885,6 +1883,143 @@ impl Program {
                 } => {
                     // At this point we know it's not a rollback
                     if *current_index >= views.len() {
+                        // Notify BEFORE clearing - callbacks fire BEFORE commit completes.
+                        // WARNING: Changes may still be rolled back if a later error occurs.
+                        // If your use case requires guaranteed committed data, poll the view
+                        // directly after the transaction completes.
+
+                        // Step 1: Gather schema info BEFORE acquiring callback lock (avoid lock ordering issues)
+                        let mut view_schemas: std::collections::HashMap<String, Vec<String>> =
+                            std::collections::HashMap::new();
+                        {
+                            let schema = self.connection.schema.read();
+                            for view_name in views.iter() {
+                                if let Some(view_arc) = schema.get_materialized_view(view_name) {
+                                    let view = view_arc.lock();
+                                    let column_names: Vec<String> = view
+                                        .column_schema
+                                        .flat_columns()
+                                        .iter()
+                                        .filter_map(|col| col.name.clone())
+                                        .collect();
+                                    view_schemas.insert(view_name.clone(), column_names);
+                                }
+                            }
+                        }
+                        // Schema lock is now dropped
+
+                        // Step 2: Clone callbacks to avoid holding lock during execution (race condition fix)
+                        let callbacks_to_invoke: Vec<(
+                            crate::types::RelationFilter,
+                            crate::types::ChangeCallbackFn,
+                        )> = {
+                            let callbacks = self.connection.db.change_callbacks.read();
+                            if callbacks.is_empty() {
+                                Vec::new()
+                            } else {
+                                callbacks
+                                    .iter()
+                                    .map(|(_id, filter, callback)| {
+                                        (filter.clone(), Arc::clone(callback))
+                                    })
+                                    .collect()
+                            }
+                        };
+                        // Callback lock is now dropped
+
+                        // Step 3: Build events and invoke callbacks
+                        if !callbacks_to_invoke.is_empty() {
+                            for view_name in views.iter() {
+                                // Skip views without schema - don't use fake column names
+                                let Some(column_names) = view_schemas.get(view_name) else {
+                                    tracing::warn!(
+                                        "Matview callback: Could not find schema for view '{}', skipping callback",
+                                        view_name
+                                    );
+                                    continue;
+                                };
+
+                                let Some(tx_state) =
+                                    self.connection.view_transaction_states.get(view_name)
+                                else {
+                                    continue;
+                                };
+
+                                let mut changes = Vec::new();
+
+                                // Get the output delta (changes to the view's result set)
+                                if let Some(output_delta) = tx_state.get_output_delta() {
+                                    // Convert each delta entry to DatabaseChange
+                                    for (idx, (row, weight)) in
+                                        output_delta.changes.iter().enumerate()
+                                    {
+                                        // Create ImmutableRecord from the row values
+                                        let record = crate::types::ImmutableRecord::from_values(
+                                            row.values.iter(),
+                                            row.values.len(),
+                                        );
+                                        let bin_record = record.get_payload().to_vec();
+
+                                        let change_type = match weight {
+                                            1 => crate::types::DatabaseChangeType::Insert {
+                                                bin_record,
+                                            },
+                                            -1 => crate::types::DatabaseChangeType::Delete {
+                                                bin_record,
+                                            },
+                                            _ => continue, // Skip if weight is 0 or unexpected
+                                        };
+
+                                        changes.push(crate::types::DatabaseChange {
+                                            change_id: (idx + 1) as i64,
+                                            change_time: 0, // We don't track time for view changes
+                                            change: change_type,
+                                            table_name: view_name.clone(), // The "table" is the view itself
+                                            id: row.rowid,
+                                        });
+                                    }
+                                }
+
+                                // Skip the callback when the matview's output didn't
+                                // actually change. Upstream base table writes whose deltas
+                                // don't intersect the view's projection (and chained
+                                // matviews whose upstream output was empty) leave changes
+                                // empty here — firing would deliver a spurious event.
+                                if changes.is_empty() {
+                                    continue;
+                                }
+
+                                // Build the event with schema metadata
+                                let event = crate::types::RelationChangeEvent {
+                                    relation_name: view_name.clone(),
+                                    columns: column_names.clone(),
+                                    changes,
+                                };
+
+                                // Call registered callbacks with panic protection
+                                for (filter, callback) in &callbacks_to_invoke {
+                                    let should_fire = filter
+                                        .as_ref()
+                                        .map(|f| f.contains(view_name))
+                                        .unwrap_or(true);
+                                    if should_fire {
+                                        let result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                callback(&event);
+                                            }),
+                                        );
+                                        if let Err(panic_info) = result {
+                                            tracing::error!(
+                                                "Matview change callback panicked for view '{}': {:?}",
+                                                view_name,
+                                                panic_info
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // All done, clear the transaction states
                         self.connection.view_transaction_states.clear();
                         state.view_delta_state = ViewDeltaCommitState::Done;
@@ -1911,8 +2046,46 @@ impl Program {
                         }
 
                         // Handle I/O from merge_delta - pass pager, circuit will create its own cursor
+                        // merge_delta returns the output delta (changes to the view's result set)
                         match view.merge_delta(delta_set, pager.clone())? {
-                            IOResult::Done(()) => {
+                            IOResult::Done(output_delta) => {
+                                // Store the output delta in the transaction state for the callback
+                                if let Some(view_state) =
+                                    self.connection.view_transaction_states.get(view_name)
+                                {
+                                    view_state.set_output_delta(output_delta.clone());
+                                }
+
+                                // Propagate output delta to views that depend on this view
+                                // This enables chained materialized view updates
+                                if !output_delta.is_empty() {
+                                    let dependent_views =
+                                        schema.get_dependent_materialized_views(view_name);
+                                    for dep_view_name in dependent_views {
+                                        let dep_tx_state = self
+                                            .connection
+                                            .view_transaction_states
+                                            .get_or_create(&dep_view_name);
+                                        // The current view's name is what the dependent view references
+                                        // Pass the output delta as input to the dependent view
+                                        for (row, weight) in output_delta.changes.iter() {
+                                            if *weight > 0 {
+                                                dep_tx_state.insert(
+                                                    view_name,
+                                                    row.rowid,
+                                                    row.values.clone(),
+                                                );
+                                            } else if *weight < 0 {
+                                                dep_tx_state.delete(
+                                                    view_name,
+                                                    row.rowid,
+                                                    row.values.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Move to next view
                                 state.view_delta_state = ViewDeltaCommitState::Processing {
                                     views: views.clone(),

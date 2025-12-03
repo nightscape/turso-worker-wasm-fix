@@ -2,13 +2,14 @@ use super::compiler::{DbspCircuit, DbspCompiler, DeltaSet};
 use super::dbsp::Delta;
 use super::operator::ComputationTracker;
 use crate::numeric::Numeric;
-use crate::schema::{BTreeTable, Schema};
+use crate::schema::{BTreeTable, Column, Schema, Table};
 use crate::storage::btree::CursorTrait;
 use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::logical::LogicalPlanBuilder;
 use crate::types::{IOResult, Value};
 use crate::util::{extract_view_columns, ViewColumnSchema};
+use crate::vtab::VirtualTable;
 use crate::{return_if_io, LimboError, Pager, Result, Statement};
 use parking_lot::Mutex as ParkingLotMutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -112,13 +113,19 @@ impl fmt::Debug for PopulateState {
 /// Uses Mutex instead of RefCell for thread safety.
 #[derive(Debug, Default)]
 pub struct ViewTransactionState {
+    // Per-table deltas for uncommitted changes (input to the view)
+    // Maps table_name -> Delta for that table
     table_deltas: ParkingLotMutex<HashMap<String, Delta>>,
+    // Output delta for the view (the actual changes to the view's result set)
+    // Computed when merge_delta is called
+    output_delta: ParkingLotMutex<Option<Delta>>,
 }
 
 impl Clone for ViewTransactionState {
     fn clone(&self) -> Self {
         Self {
             table_deltas: ParkingLotMutex::new(self.table_deltas.lock().clone()),
+            output_delta: ParkingLotMutex::new(self.output_delta.lock().clone()),
         }
     }
 }
@@ -128,6 +135,7 @@ impl ViewTransactionState {
     pub fn new() -> Self {
         Self {
             table_deltas: ParkingLotMutex::new(HashMap::default()),
+            output_delta: ParkingLotMutex::new(None),
         }
     }
 
@@ -148,11 +156,22 @@ impl ViewTransactionState {
     /// Clear all changes in the delta
     pub fn clear(&self) {
         self.table_deltas.lock().clear();
+        *self.output_delta.lock() = None;
     }
 
-    /// Get deltas organized by table
+    /// Get deltas organized by table (input deltas)
     pub fn get_table_deltas(&self) -> HashMap<String, Delta> {
         self.table_deltas.lock().clone()
+    }
+
+    /// Set the output delta (the actual changes to the view's result set)
+    pub fn set_output_delta(&self, delta: Delta) {
+        *self.output_delta.lock() = Some(delta);
+    }
+
+    /// Get the output delta (the actual changes to the view's result set)
+    pub fn get_output_delta(&self) -> Option<Delta> {
+        self.output_delta.lock().clone()
     }
 
     /// Check if the delta is empty
@@ -219,6 +238,55 @@ impl AllViewsTxState {
     }
 }
 
+/// Lightweight representation of a table referenced by a materialized view.
+/// Works for both BTree tables and virtual/foreign tables.
+#[derive(Debug, Clone)]
+pub struct ReferencedTable {
+    pub name: String,
+    pub columns: Vec<Column>,
+    pub has_rowid: bool,
+    rowid_alias_index: Option<usize>,
+    /// Virtual/foreign tables don't expose `rowid` in SQL — need synthetic rowids.
+    is_virtual: bool,
+}
+
+impl ReferencedTable {
+    /// Build from any table type in the schema.
+    /// Returns None for FromClauseSubquery (not a real table).
+    pub fn from_schema(schema: &Schema, table_name: &str) -> Option<Self> {
+        match schema.get_table(table_name)?.as_ref() {
+            Table::BTree(btree) => Some(Self::from_btree(btree)),
+            Table::Virtual(vtab) => Some(Self::from_virtual(vtab)),
+            Table::FromClauseSubquery(_) | Table::RecursiveCte(_) => None,
+        }
+    }
+
+    pub fn from_btree(table: &BTreeTable) -> Self {
+        let rowid_alias_index = table.get_rowid_alias_column().map(|(idx, _)| idx);
+        Self {
+            name: table.name.clone(),
+            columns: table.columns.clone(),
+            has_rowid: table.has_rowid,
+            rowid_alias_index,
+            is_virtual: false,
+        }
+    }
+
+    pub fn from_virtual(table: &VirtualTable) -> Self {
+        Self {
+            name: table.name.clone(),
+            columns: table.columns.clone(),
+            has_rowid: true,
+            rowid_alias_index: None,
+            is_virtual: true,
+        }
+    }
+
+    pub fn get_rowid_alias_column(&self) -> Option<usize> {
+        self.rowid_alias_index
+    }
+}
+
 /// Incremental view that maintains its state through a DBSP circuit
 ///
 /// This version keeps everything in-memory. This is acceptable for small views, since DBSP
@@ -240,7 +308,7 @@ pub struct IncrementalView {
     circuit: DbspCircuit,
 
     // All tables referenced by this view (from FROM clause and JOINs)
-    referenced_tables: Vec<Arc<BTreeTable>>,
+    referenced_tables: Vec<ReferencedTable>,
     // Mapping from table aliases to actual table names (e.g., "c" -> "customers")
     table_aliases: HashMap<String, String>,
     // Mapping from table name to fully qualified name (e.g., "customers" -> "main.customers")
@@ -407,7 +475,7 @@ impl IncrementalView {
     pub fn new(
         name: String,
         select_stmt: ast::Select,
-        referenced_tables: Vec<Arc<BTreeTable>>,
+        referenced_tables: Vec<ReferencedTable>,
         table_aliases: HashMap<String, String>,
         qualified_table_names: HashMap<String, String>,
         table_conditions: HashMap<String, Vec<Option<ast::Expr>>>,
@@ -452,6 +520,11 @@ impl IncrementalView {
         &self.name
     }
 
+    /// Reset the populate state so the view can be repopulated (used by REFRESH).
+    pub fn reset_populate_state(&mut self) {
+        self.populate_state = PopulateState::Start;
+    }
+
     /// Execute the circuit with uncommitted changes to get processed delta
     pub fn execute_with_uncommitted(
         &mut self,
@@ -480,8 +553,8 @@ impl IncrementalView {
     }
 
     /// Get all tables referenced by this view
-    pub fn get_referenced_tables(&self) -> Vec<Arc<BTreeTable>> {
-        self.referenced_tables.clone()
+    pub fn get_referenced_tables(&self) -> &[ReferencedTable] {
+        &self.referenced_tables
     }
 
     /// Process a single table reference from a FROM or JOIN clause
@@ -489,7 +562,7 @@ impl IncrementalView {
         name: &ast::QualifiedName,
         alias: &Option<ast::As>,
         schema: &Schema,
-        table_map: &mut HashMap<String, Arc<BTreeTable>>,
+        table_map: &mut HashMap<String, ReferencedTable>,
         aliases: &mut HashMap<String, String>,
         qualified_names: &mut HashMap<String, String>,
         cte_names: &HashSet<String>,
@@ -505,21 +578,18 @@ impl IncrementalView {
 
         // Skip CTEs - they're not real tables
         if !cte_names.contains(table_name) {
-            if let Some(table) = schema.get_btree_table(table_name) {
-                table_map.insert(table_name.to_string(), table);
-                qualified_names.insert(table_name.to_string(), qualified_name);
+            let ref_table = ReferencedTable::from_schema(schema, table_name).ok_or_else(|| {
+                LimboError::ParseError(format!("Table '{table_name}' not found in schema"))
+            })?;
+            table_map.insert(table_name.to_string(), ref_table);
+            qualified_names.insert(table_name.to_string(), qualified_name);
 
-                // Store the alias mapping if there is an alias
-                if let Some(alias_enum) = alias {
-                    aliases.insert(
-                        alias_enum.name().as_str().to_string(),
-                        table_name.to_string(),
-                    );
-                }
-            } else {
-                return Err(LimboError::ParseError(format!(
-                    "Table '{table_name}' not found in schema"
-                )));
+            // Store the alias mapping if there is an alias
+            if let Some(alias_enum) = alias {
+                aliases.insert(
+                    alias_enum.name().as_str().to_string(),
+                    table_name.to_string(),
+                );
             }
         }
         Ok(())
@@ -528,7 +598,7 @@ impl IncrementalView {
     fn extract_one_statement(
         select: &ast::OneSelect,
         schema: &Schema,
-        table_map: &mut HashMap<String, Arc<BTreeTable>>,
+        table_map: &mut HashMap<String, ReferencedTable>,
         aliases: &mut HashMap<String, String>,
         qualified_names: &mut HashMap<String, String>,
         table_conditions: &mut HashMap<String, Vec<Option<ast::Expr>>>,
@@ -627,7 +697,7 @@ impl IncrementalView {
     fn extract_all_tables(
         select: &ast::Select,
         schema: &Schema,
-        tables: &mut Vec<Arc<BTreeTable>>,
+        tables: &mut Vec<ReferencedTable>,
         aliases: &mut HashMap<String, String>,
         qualified_names: &mut HashMap<String, String>,
         table_conditions: &mut HashMap<String, Vec<Option<ast::Expr>>>,
@@ -654,7 +724,7 @@ impl IncrementalView {
     fn extract_all_tables_inner(
         select: &ast::Select,
         schema: &Schema,
-        table_map: &mut HashMap<String, Arc<BTreeTable>>,
+        table_map: &mut HashMap<String, ReferencedTable>,
         aliases: &mut HashMap<String, String>,
         qualified_names: &mut HashMap<String, String>,
         table_conditions: &mut HashMap<String, Vec<Option<ast::Expr>>>,
@@ -727,7 +797,7 @@ impl IncrementalView {
 
     pub fn generate_populate_queries(
         select_stmt: &ast::Select,
-        referenced_tables: &[Arc<BTreeTable>],
+        referenced_tables: &[ReferencedTable],
         table_aliases: &HashMap<String, String>,
         qualified_table_names: &HashMap<String, String>,
         table_conditions: &HashMap<String, Vec<Option<ast::Expr>>>,
@@ -741,12 +811,10 @@ impl IncrementalView {
         let mut queries = Vec::new();
 
         for table in referenced_tables {
-            // Check if the table has a rowid alias (INTEGER PRIMARY KEY column)
-            let has_rowid_alias = table.columns().iter().any(|col| col.is_rowid_alias());
-
-            // Select all columns. The circuit will handle filtering and projection
-            // If there's a rowid alias, we don't need to select rowid separately
-            let select_clause = if has_rowid_alias {
+            // Virtual tables (including foreign tables) don't expose `rowid` in SQL.
+            // BTree tables with a rowid alias include it in `*`.
+            // Only bare BTree tables without a rowid alias need explicit `, rowid`.
+            let select_clause = if table.is_virtual || table.get_rowid_alias_column().is_some() {
                 "*".to_string()
             } else {
                 "*, rowid".to_string()
@@ -789,7 +857,7 @@ impl IncrementalView {
         _select_stmt: &ast::Select,
         conditions: &[Option<ast::Expr>],
         table_name: &str,
-        _referenced_tables: &[Arc<BTreeTable>],
+        _referenced_tables: &[ReferencedTable],
         table_aliases: &HashMap<String, String>,
     ) -> crate::Result<String> {
         // Check if any conditions are None (SELECTs without WHERE)
@@ -1137,7 +1205,7 @@ impl IncrementalView {
                 } else {
                     // Check which table has this column
                     for table_name in all_tables {
-                        if let Some(table) = schema.get_btree_table(table_name) {
+                        if let Some(table) = schema.get_table(table_name) {
                             if table
                                 .columns()
                                 .iter()
@@ -1325,15 +1393,18 @@ impl IncrementalView {
                                     row.get_values().cloned().collect();
 
                                 // Extract rowid and values using helper
-                                let (rowid, values) =
-                                    match self.extract_rowid_and_values(all_values, current_idx) {
-                                        Some(result) => result,
-                                        None => {
-                                            // Invalid rowid, skip this row
-                                            rows_processed += 1;
-                                            continue;
-                                        }
-                                    };
+                                let (rowid, values) = match self.extract_rowid_and_values(
+                                    all_values,
+                                    current_idx,
+                                    rows_processed as i64 + 1,
+                                ) {
+                                    Some(result) => result,
+                                    None => {
+                                        // Invalid rowid, skip this row
+                                        rows_processed += 1;
+                                        continue;
+                                    }
+                                };
 
                                 // Process this row
                                 match self.process_one_row(
@@ -1538,31 +1609,39 @@ impl IncrementalView {
         let table_name = self.referenced_tables[table_idx].name.clone();
         delta_set.insert(table_name, single_row_delta);
 
-        // Process through merge_delta
-        self.merge_delta(delta_set, pager)
+        // Process through merge_delta - we discard the output delta here since
+        // this is used during population, not during transaction commit
+        match self.merge_delta(delta_set, pager)? {
+            IOResult::Done(_output_delta) => Ok(IOResult::Done(())),
+            IOResult::IO(io) => Ok(IOResult::IO(io)),
+        }
     }
 
-    /// Extract rowid and values from a row
+    /// Extract rowid and values from a row.
+    /// `synthetic_rowid` is used for virtual/foreign tables that don't expose rowid in SQL.
     fn extract_rowid_and_values(
         &self,
         all_values: Vec<Value>,
         table_idx: usize,
+        synthetic_rowid: i64,
     ) -> Option<(i64, Vec<Value>)> {
-        if let Some((idx, _)) = self.referenced_tables[table_idx].get_rowid_alias_column() {
+        let table = &self.referenced_tables[table_idx];
+        if table.is_virtual {
+            // Virtual/foreign tables: all values are columns, use synthetic rowid
+            Some((synthetic_rowid, all_values))
+        } else if let Some(idx) = table.get_rowid_alias_column() {
             // The rowid is the value at the rowid alias column index
             let rowid = match all_values.get(idx) {
                 Some(Value::Numeric(Numeric::Integer(id))) => *id,
-                _ => return None, // Invalid rowid
+                _ => return None,
             };
-            // All values are table columns (no separate rowid was selected)
             Some((rowid, all_values))
         } else {
             // The last value is the explicitly selected rowid
             let rowid = match all_values.last() {
                 Some(Value::Numeric(Numeric::Integer(id))) => *id,
-                _ => return None, // Invalid rowid
+                _ => return None,
             };
-            // Get all values except the rowid
             let values = all_values[..all_values.len() - 1].to_vec();
             Some((rowid, values))
         }
@@ -1573,18 +1652,18 @@ impl IncrementalView {
         &mut self,
         delta_set: DeltaSet,
         pager: Arc<crate::Pager>,
-    ) -> crate::Result<IOResult<()>> {
+    ) -> crate::Result<IOResult<Delta>> {
         // Early return if all deltas are empty
         if delta_set.is_empty() {
-            return Ok(IOResult::Done(()));
+            return Ok(IOResult::Done(Delta::new()));
         }
 
         // Use the circuit to process the deltas and write to btree
         let input_data = delta_set.into_map();
 
-        // The circuit now handles all btree I/O internally with the provided pager
-        let _delta = return_if_io!(self.circuit.commit(input_data, pager));
-        Ok(IOResult::Done(()))
+        // The circuit handles all btree I/O internally and returns the output delta
+        let output_delta = return_if_io!(self.circuit.commit(input_data, pager));
+        Ok(IOResult::Done(output_delta))
     }
 }
 
@@ -1789,7 +1868,7 @@ mod tests {
 
     // Type alias for the complex return type of extract_all_tables
     type ExtractedTableInfo = (
-        Vec<Arc<BTreeTable>>,
+        Vec<ReferencedTable>,
         HashMap<String, String>,
         HashMap<String, String>,
         HashMap<String, Vec<Option<ast::Expr>>>,
@@ -2723,7 +2802,7 @@ mod tests {
         let schema = create_test_schema();
 
         // Get the orders table twice (simulating what would happen with CTEs)
-        let orders_table = schema.get_btree_table("orders").unwrap();
+        let orders_table = ReferencedTable::from_btree(&schema.get_btree_table("orders").unwrap());
 
         let referenced_tables = vec![orders_table.clone(), orders_table];
 
@@ -2900,5 +2979,317 @@ mod tests {
             customers_query.contains("WHERE"),
             "Customers query should have WHERE clause"
         );
+    }
+}
+
+/// Tests for concurrent IVM operations.
+///
+/// These tests verify thread safety of IVM operations under concurrent access.
+/// Related to: https://github.com/tursodatabase/turso/issues/1552
+#[cfg(all(shuttle, test))]
+mod shuttle_ivm_tests {
+    use crate::io::MemoryIO;
+    use crate::sync::Arc;
+    use crate::thread;
+    use crate::{Database, DatabaseOpts, OpenFlags};
+
+    fn create_test_db_with_views() -> Arc<Database> {
+        let io = Arc::new(MemoryIO::new());
+        Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::default(),
+            DatabaseOpts {
+                enable_views: true,
+                enable_strict: false,
+                enable_load_extension: false,
+                enable_encryption: false,
+                enable_index_method: false,
+                enable_autovacuum: false,
+                enable_triggers: false,
+                enable_attach: false,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Test concurrent INSERTs triggering IVM on the same materialized view.
+    ///
+    /// This test reproduces the bug described in IVM-CONCURRENCY-BUG.md:
+    /// When two concurrent write operations both trigger IVM on the same
+    /// materialized view, the B-tree's overflow cell ordering invariant
+    /// can be violated.
+    ///
+    /// The assertion at btree.rs checks that overflow cells are sequential:
+    /// ```
+    /// turso_assert!(overflow_cell.index + 1 == cell_idx, "multiple overflow cells...")
+    /// ```
+    ///
+    /// This fails when:
+    /// 1. Thread A inserts at cell_idx=N, page overflows, creates overflow cell at index N
+    /// 2. Thread B inserts at cell_idx=M (where M != N+1), tries to create overflow cell
+    /// 3. Assertion fails because M != N+1
+    #[test]
+    fn concurrent_ivm_inserts_overflow_cell_ordering() {
+        shuttle::check_random(
+            || {
+                let db = create_test_db_with_views();
+
+                // Setup: create table and materialized view
+                let setup_conn = db.connect().unwrap();
+                setup_conn
+                    .execute("CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT)")
+                    .unwrap();
+                setup_conn
+                    .execute("CREATE MATERIALIZED VIEW events_view AS SELECT id, data FROM events")
+                    .unwrap();
+                setup_conn.close().unwrap();
+
+                // Spawn multiple threads doing concurrent inserts
+                // Each insert triggers IVM on the same materialized view
+                // Note: Keep these numbers small for shuttle (deterministic scheduler has limited stack)
+                let num_threads = 2;
+                let inserts_per_thread = 3;
+
+                let mut handles = vec![];
+                for thread_id in 0..num_threads {
+                    let db_clone = db.clone();
+                    let handle = thread::spawn(move || {
+                        let conn = db_clone.connect().unwrap();
+                        for i in 0..inserts_per_thread {
+                            let id = thread_id * 1000 + i;
+                            let sql = format!(
+                                "INSERT INTO events (id, data) VALUES ({}, 'thread_{}_item_{}')",
+                                id, thread_id, i
+                            );
+                            // This may fail with BUSY, which is acceptable
+                            let _ = conn.execute(&sql);
+                        }
+                        conn.close().unwrap();
+                    });
+                    handles.push(handle);
+                }
+
+                // Wait for all threads - if the bug manifests, one will panic with:
+                // "multiple overflow cells can only occur when a parent overflows..."
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+
+                // Verify data integrity if we get here
+                let verify_conn = db.connect().unwrap();
+                let mut count = 0i64;
+                let mut stmt = verify_conn
+                    .query("SELECT COUNT(*) FROM events_view")
+                    .unwrap()
+                    .unwrap();
+                stmt.run_with_row_callback(|row| {
+                    count = row.get_value(0).as_int().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                // Some inserts may have failed due to BUSY, but we should have some data
+                assert!(count > 0, "Should have inserted some rows");
+            },
+            100, // Keep iterations low for shuttle's stack limits
+        );
+    }
+
+    /// Test concurrent INSERTs with a simple view (no aggregation).
+    ///
+    /// This is a minimal test that should work within shuttle's stack limits.
+    #[test]
+    fn concurrent_ivm_simple_view() {
+        shuttle::check_random(
+            || {
+                let db = create_test_db_with_views();
+
+                let setup_conn = db.connect().unwrap();
+                setup_conn
+                    .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value INTEGER)")
+                    .unwrap();
+                setup_conn
+                    .execute("CREATE MATERIALIZED VIEW items_view AS SELECT id, value FROM items")
+                    .unwrap();
+                setup_conn.close().unwrap();
+
+                // Minimal workload for shuttle
+                let num_threads = 2;
+                let inserts_per_thread = 2;
+
+                let mut handles = vec![];
+                for thread_id in 0..num_threads {
+                    let db_clone = db.clone();
+                    let handle = thread::spawn(move || {
+                        let conn = db_clone.connect().unwrap();
+                        for i in 0..inserts_per_thread {
+                            let id = thread_id * 1000 + i;
+                            let sql =
+                                format!("INSERT INTO items (id, value) VALUES ({}, {})", id, i);
+                            let _ = conn.execute(&sql);
+                        }
+                        conn.close().unwrap();
+                    });
+                    handles.push(handle);
+                }
+
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            },
+            100, // Fewer iterations to avoid stack issues
+        );
+    }
+}
+
+/// Non-shuttle concurrent IVM tests that can run with standard `cargo test`.
+///
+/// These tests use std::thread directly and are useful for reproducing the
+/// IVM concurrency bug without the shuttle infrastructure.
+#[cfg(test)]
+mod concurrent_ivm_tests {
+    use crate::io::MemoryIO;
+    use crate::sync::Arc;
+    use crate::{Database, DatabaseOpts, OpenFlags};
+    use std::thread;
+
+    fn create_test_db_with_views() -> Arc<Database> {
+        let io = Arc::new(MemoryIO::new());
+        Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::default(),
+            DatabaseOpts {
+                enable_views: true,
+                enable_strict: false,
+                enable_load_extension: false,
+                enable_encryption: false,
+                enable_index_method: false,
+                enable_autovacuum: false,
+                enable_triggers: false,
+                enable_attach: false,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Test concurrent INSERTs triggering IVM on the same materialized view.
+    ///
+    /// This test reproduces the bug described in IVM-CONCURRENCY-BUG.md.
+    /// Expected behavior:
+    /// - In debug builds: panics with "multiple overflow cells can only occur..."
+    /// - In release builds: may cause silent data corruption
+    ///
+    /// If this test passes without panic, the IVM concurrency bug has been fixed.
+    #[test]
+    #[ignore] // Enable when testing the bug - may panic or hang
+    fn test_concurrent_ivm_inserts() {
+        let db = create_test_db_with_views();
+
+        // Setup: create table and materialized view
+        let setup_conn = db.connect().unwrap();
+        setup_conn
+            .execute("CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT)")
+            .unwrap();
+        setup_conn
+            .execute("CREATE MATERIALIZED VIEW events_view AS SELECT id, data FROM events")
+            .unwrap();
+        setup_conn.close().unwrap();
+
+        // Spawn multiple threads doing concurrent inserts
+        let num_threads = 4;
+        let inserts_per_thread = 100;
+
+        let mut handles = vec![];
+        for thread_id in 0..num_threads {
+            let db_clone = db.clone();
+            let handle = thread::spawn(move || {
+                let conn = db_clone.connect().unwrap();
+                for i in 0..inserts_per_thread {
+                    let id = thread_id * 1000 + i;
+                    let sql = format!(
+                        "INSERT INTO events (id, data) VALUES ({id}, 'thread_{thread_id}_item_{i}')"
+                    );
+                    // Ignore BUSY errors - we're testing concurrent access
+                    let _ = conn.execute(&sql);
+                }
+                conn.close().unwrap();
+            });
+            handles.push(handle);
+        }
+
+        // Wait for all threads
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // Verify we can still query the view
+        let verify_conn = db.connect().unwrap();
+        let mut count = 0i64;
+        let mut stmt = verify_conn
+            .query("SELECT COUNT(*) FROM events_view")
+            .unwrap()
+            .unwrap();
+        stmt.run_with_row_callback(|row| {
+            count = row.get_value(0).as_int().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(count > 0, "Should have inserted some rows, got {count}");
+    }
+
+    /// Stress test with more threads and aggregation to maximize IVM contention.
+    #[test]
+    #[ignore] // Enable when testing the bug
+    fn test_concurrent_ivm_stress() {
+        for iteration in 0..10 {
+            let db = create_test_db_with_views();
+
+            let setup_conn = db.connect().unwrap();
+            setup_conn
+                .execute(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, value INTEGER, category TEXT)",
+                )
+                .unwrap();
+            setup_conn
+                .execute(
+                    "CREATE MATERIALIZED VIEW items_summary AS \
+                     SELECT category, COUNT(*) as cnt FROM items GROUP BY category",
+                )
+                .unwrap();
+            setup_conn.close().unwrap();
+
+            let num_threads = 8;
+            let inserts_per_thread = 50;
+
+            let mut handles = vec![];
+            for thread_id in 0..num_threads {
+                let db_clone = db.clone();
+                let handle = thread::spawn(move || {
+                    let conn = db_clone.connect().unwrap();
+                    for i in 0..inserts_per_thread {
+                        let id = thread_id * 1000 + i;
+                        let category = format!("cat_{}", thread_id % 3);
+                        let sql = format!(
+                            "INSERT INTO items (id, value, category) VALUES ({}, {}, '{}')",
+                            id,
+                            i * 10,
+                            category
+                        );
+                        let _ = conn.execute(&sql);
+                    }
+                    conn.close().unwrap();
+                });
+                handles.push(handle);
+            }
+
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            println!("Iteration {iteration} completed successfully");
+        }
     }
 }

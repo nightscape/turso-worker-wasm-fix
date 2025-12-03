@@ -212,6 +212,7 @@ pub mod tests {
     pub struct TestContext {
         pub opts: Opts,
         pub tables: Vec<Table>,
+        pub views: Vec<crate::model::view::View>,
     }
 
     impl Default for TestContext {
@@ -231,6 +232,10 @@ pub mod tests {
     impl GenerationContext for TestContext {
         fn tables(&self) -> &Vec<Table> {
             &self.tables
+        }
+
+        fn views(&self) -> &Vec<crate::model::view::View> {
+            &self.views
         }
 
         fn opts(&self) -> &Opts {

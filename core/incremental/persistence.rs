@@ -80,6 +80,7 @@ pub enum WriteRow {
     },
     InsertIndex {
         rowid: i64,
+        needs_seek: bool,
     },
     UpdateExisting {
         rowid: i64,
@@ -197,9 +198,8 @@ impl WriteRow {
                         .table_cursor
                         .seek(SeekKey::TableRowId(*rowid), SeekOp::GE { eq_only: true }));
 
-                    // Transition to DeleteIndex to also delete the index entry
-                    *self = WriteRow::DeleteIndex;
                     return_if_io!(cursors.table_cursor.delete());
+                    *self = WriteRow::DeleteIndex;
                 }
                 WriteRow::DeleteIndex => {
                     // Re-seek the index cursor to ensure it's positioned correctly.
@@ -212,13 +212,11 @@ impl WriteRow {
                         SeekOp::GE { eq_only: true }
                     ));
 
-                    // Mark as Done before delete to avoid retry on I/O
-                    *self = WriteRow::Done;
-
                     // Only delete if we found the entry (it might have been deleted already)
                     if matches!(res, SeekResult::Found) {
                         return_if_io!(cursors.index_cursor.delete());
                     }
+                    *self = WriteRow::Done;
                 }
                 WriteRow::ComputeNewRowId { final_weight } => {
                     // Find the last rowid to compute the next one
@@ -266,11 +264,27 @@ impl WriteRow {
                         ImmutableRecord::from_values(&complete_record, complete_record.len())?;
                     let btree_key = BTreeKey::new_table_rowid(rowid_val, Some(&immutable_record));
 
-                    // Transition to InsertIndex state after table insertion
-                    *self = WriteRow::InsertIndex { rowid: rowid_val };
                     return_if_io!(cursors.table_cursor.insert(&btree_key));
+                    *self = WriteRow::InsertIndex {
+                        rowid: rowid_val,
+                        needs_seek: true,
+                    };
                 }
-                WriteRow::InsertIndex { rowid } => {
+                WriteRow::InsertIndex { rowid, needs_seek } if *needs_seek => {
+                    // Re-seek the index cursor to ensure it's positioned correctly.
+                    // Cursor position is not preserved across I/O yields.
+                    let mut index_values = index_key.clone();
+                    index_values.push(Value::from_i64(*rowid));
+                    let index_record =
+                        ImmutableRecord::from_values(&index_values, index_values.len());
+
+                    return_if_io!(cursors.index_cursor.seek(
+                        SeekKey::IndexKey(&index_record),
+                        SeekOp::GE { eq_only: false }
+                    ));
+                    *needs_seek = false;
+                }
+                WriteRow::InsertIndex { rowid, .. } => {
                     // For has_rowid indexes, we need to append the rowid to the index key
                     // Use the function parameter index_key directly
                     let mut index_values = index_key.clone();
@@ -281,9 +295,8 @@ impl WriteRow {
                         ImmutableRecord::from_values(&index_values, index_values.len())?;
                     let index_btree_key = BTreeKey::new_index_key(&index_record);
 
-                    // Mark as Done before index insert to avoid retry on I/O
-                    *self = WriteRow::Done;
                     return_if_io!(cursors.index_cursor.insert(&index_btree_key));
+                    *self = WriteRow::Done;
                 }
                 WriteRow::UpdateExisting {
                     rowid,
@@ -298,10 +311,9 @@ impl WriteRow {
                         ImmutableRecord::from_values(&complete_record, complete_record.len())?;
                     let btree_key = BTreeKey::new_table_rowid(*rowid, Some(&immutable_record));
 
-                    // Mark as Done before insert to avoid retry on I/O
-                    *self = WriteRow::Done;
                     // BTree insert with existing key will replace the old value
                     return_if_io!(cursors.table_cursor.insert(&btree_key));
+                    *self = WriteRow::Done;
                 }
                 WriteRow::Done => {
                     return Ok(IOResult::Done(()));
@@ -445,6 +457,276 @@ mod tests {
         assert!(
             !matches!(res2, Ok(SeekResult::Found)),
             "Row should be removed after net-zero weight"
+        );
+    }
+
+    /// Simulates the scenario where an I/O yield occurs during the table insert
+    /// in InsertNew, and the index cursor is left in a stale position.
+    ///
+    /// Verifies that InsertIndex re-seeks the index cursor before inserting.
+    /// After an I/O yield during the table insert, the index cursor may have been
+    /// repositioned by other operations. The `needs_seek` flag ensures the cursor
+    /// is re-positioned to the correct key before the index insert happens.
+    #[test]
+    fn test_write_row_stale_index_cursor_after_simulated_io_yield() {
+        let (pager, table_root, index_root) = create_test_pager();
+        let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
+        let index_def = create_dbsp_state_index(index_root);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
+
+        let op_id = 1i64;
+        let zset_id = 1i64;
+
+        // Insert some entries normally to populate the B-tree
+        for i in 1..=10 {
+            let mut wr = WriteRow::new();
+            let ik = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+            ];
+            let rv = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+                Value::Null,
+            ];
+            pager
+                .io
+                .block(|| wr.write_row(&mut cursors, ik.clone(), rv.clone(), 1))
+                .unwrap();
+        }
+
+        // Now simulate inserting element_id=20 with a simulated I/O yield.
+        // Step 1: Manually perform the table insert (what InsertNew does)
+        let new_elem_id = 20i64;
+        let rowid = 11i64; // next rowid after 10 entries
+
+        // Seek and insert into table
+        pager
+            .io
+            .block(|| {
+                cursors
+                    .table_cursor
+                    .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: false })
+            })
+            .unwrap();
+        let complete_record = vec![
+            Value::from_i64(op_id),
+            Value::from_i64(zset_id),
+            Value::from_i64(new_elem_id),
+            Value::Null,
+            Value::from_i64(1), // weight=1
+        ];
+        let immutable_record =
+            ImmutableRecord::from_values(&complete_record, complete_record.len());
+        let btree_key = BTreeKey::new_table_rowid(rowid, Some(&immutable_record));
+        pager
+            .io
+            .block(|| cursors.table_cursor.insert(&btree_key))
+            .unwrap();
+
+        // Step 2: Simulate I/O yield invalidating the index cursor.
+        // Move the index cursor to element_id=1 (a wrong position for inserting element_id=20).
+        let wrong_key = vec![
+            Value::from_i64(op_id),
+            Value::from_i64(zset_id),
+            Value::from_i64(1i64),
+        ];
+        let wrong_record = ImmutableRecord::from_values(&wrong_key, wrong_key.len());
+        pager
+            .io
+            .block(|| {
+                cursors.index_cursor.seek(
+                    SeekKey::IndexKey(&wrong_record),
+                    SeekOp::GE { eq_only: false },
+                )
+            })
+            .unwrap();
+
+        // Step 3: Resume from InsertIndex with needs_seek=true (the state after InsertNew's table insert).
+        let index_key = vec![
+            Value::from_i64(op_id),
+            Value::from_i64(zset_id),
+            Value::from_i64(new_elem_id),
+        ];
+        let record_values = vec![
+            Value::from_i64(op_id),
+            Value::from_i64(zset_id),
+            Value::from_i64(new_elem_id),
+            Value::Null,
+        ];
+        let mut wr = WriteRow::InsertIndex {
+            rowid,
+            needs_seek: true,
+        };
+        pager
+            .io
+            .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))
+            .unwrap();
+
+        // Step 4: Verify the index entry for element_id=20 exists and points to
+        // the correct rowid
+        let search_key = vec![
+            Value::from_i64(op_id),
+            Value::from_i64(zset_id),
+            Value::from_i64(new_elem_id),
+        ];
+        let search_record = ImmutableRecord::from_values(&search_key, search_key.len());
+        let seek_result = pager
+            .io
+            .block(|| {
+                cursors.index_cursor.seek(
+                    SeekKey::IndexKey(&search_record),
+                    SeekOp::GE { eq_only: true },
+                )
+            })
+            .unwrap();
+        assert!(
+            matches!(seek_result, SeekResult::Found),
+            "Index entry not found for element_id={new_elem_id} after simulated I/O yield"
+        );
+        let found_rowid = pager
+            .io
+            .block(|| cursors.index_cursor.rowid())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found_rowid, rowid,
+            "Index entry for element_id={new_elem_id} points to wrong rowid: expected {rowid}, got {found_rowid}"
+        );
+
+        // Also verify ALL entries are intact (the wrong cursor position might have
+        // corrupted an existing entry)
+        let count = verify_index_integrity(&pager, &mut cursors);
+        assert_eq!(
+            count, 11,
+            "Expected 11 rows (10 original + 1 new), found {count}"
+        );
+    }
+
+    #[test]
+    fn test_write_row_many_entries_index_integrity() {
+        let (pager, table_root, index_root) = create_test_pager();
+        let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
+        let index_def = create_dbsp_state_index(index_root);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
+
+        let op_id = 1i64;
+        let zset_id = 1i64;
+
+        // Insert 200+ entries with distinct element_ids to force multi-page B-tree.
+        // Each entry is a new group, so WriteRow takes the InsertNew path every time.
+        let n = 250;
+        for i in 1..=n {
+            let mut wr = WriteRow::new();
+            let index_key = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+            ];
+            let record_values = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+                Value::Null,
+            ];
+            pager
+                .io
+                .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))
+                .unwrap();
+        }
+
+        let count = verify_index_integrity(&pager, &mut cursors);
+        assert_eq!(count, n as usize, "Expected {n} rows, found {count}");
+    }
+
+    /// Test WriteRow with interleaved inserts and updates across many groups.
+    /// First inserts create new entries (InsertNew path), then updates modify
+    /// existing entries (UpdateExisting path). The alternation stresses cursor
+    /// positioning between the "found" and "not found" index seek paths.
+    #[test]
+    fn test_write_row_interleaved_insert_update_index_integrity() {
+        let (pager, table_root, index_root) = create_test_pager();
+        let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
+        let index_def = create_dbsp_state_index(index_root);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
+
+        let op_id = 1i64;
+        let zset_id = 1i64;
+        let n = 150;
+
+        // Phase 1: Insert n entries
+        for i in 1..=n {
+            let mut wr = WriteRow::new();
+            let index_key = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+            ];
+            let record_values = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+                Value::Null,
+            ];
+            pager
+                .io
+                .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))
+                .unwrap();
+        }
+
+        // Phase 2: Interleave updates to existing entries with inserts of new entries
+        for i in 1..=n {
+            // Update existing entry i (weight +1 → UpdateExisting path)
+            let mut wr = WriteRow::new();
+            let index_key = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+            ];
+            let record_values = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(i),
+                Value::Null,
+            ];
+            pager
+                .io
+                .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))
+                .unwrap();
+
+            // Insert a new entry n+i (InsertNew path)
+            let mut wr2 = WriteRow::new();
+            let new_id = n + i;
+            let index_key2 = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(new_id),
+            ];
+            let record_values2 = vec![
+                Value::from_i64(op_id),
+                Value::from_i64(zset_id),
+                Value::from_i64(new_id),
+                Value::Null,
+            ];
+            pager
+                .io
+                .block(|| {
+                    wr2.write_row(&mut cursors, index_key2.clone(), record_values2.clone(), 1)
+                })
+                .unwrap();
+        }
+
+        let count = verify_index_integrity(&pager, &mut cursors);
+        assert_eq!(
+            count,
+            (2 * n) as usize,
+            "Expected {} rows, found {count}",
+            2 * n
         );
     }
 }
