@@ -7382,7 +7382,22 @@ impl PageStack {
     /// Current page pointer being used
     #[inline(always)]
     fn current(&self) -> usize {
-        turso_assert_greater_than_or_equal!(self.current_page, 0);
+        if self.current_page < 0 {
+            let stack_pages: Vec<_> = self
+                .stack
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.as_ref().map(|pr| (i, pr.get().id)))
+                .collect();
+            panic!(
+                "[PageStack::current] current_page={} is negative! \
+                stack_depth={}, loaded_pages={:?}. \
+                This indicates the cursor was used after clear() without push().",
+                self.current_page,
+                self.stack.iter().filter(|x| x.is_some()).count(),
+                stack_pages
+            );
+        }
         self.current_page as usize
     }
 
@@ -7460,6 +7475,10 @@ impl PageStack {
     }
 
     fn clear(&mut self) {
+        tracing::trace!(
+            "[PageStack::clear] Clearing stack, previous current_page={}",
+            self.current_page
+        );
         self.unpin_all_and_clear_slots();
         self.current_page = -1;
     }

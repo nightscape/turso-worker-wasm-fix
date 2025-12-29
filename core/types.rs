@@ -3209,6 +3209,12 @@ impl DatabaseChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallbackId(u64);
 
+impl Default for CallbackId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CallbackId {
     pub fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

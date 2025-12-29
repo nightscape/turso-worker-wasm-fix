@@ -602,10 +602,49 @@ impl IncrementalOperator for JoinOperator {
         deltas: DeltaPair,
         cursors: &mut DbspStateCursors,
     ) -> Result<IOResult<Delta>> {
+        tracing::debug!(
+            "[JoinOperator::commit] Starting commit, left_changes={}, right_changes={}",
+            deltas.left.changes.len(),
+            deltas.right.changes.len()
+        );
         loop {
+            let state_name = match &self.commit_state {
+                JoinCommitState::Idle => "Idle",
+                JoinCommitState::Eval { .. } => "Eval",
+                JoinCommitState::CommitLeftDelta {
+                    current_idx,
+                    deltas,
+                    ..
+                } => {
+                    tracing::trace!(
+                        "[JoinOperator::commit] CommitLeftDelta: idx={}/{}",
+                        current_idx,
+                        deltas.left.changes.len()
+                    );
+                    "CommitLeftDelta"
+                }
+                JoinCommitState::CommitRightDelta {
+                    current_idx,
+                    deltas,
+                    ..
+                } => {
+                    tracing::trace!(
+                        "[JoinOperator::commit] CommitRightDelta: idx={}/{}",
+                        current_idx,
+                        deltas.right.changes.len()
+                    );
+                    "CommitRightDelta"
+                }
+                JoinCommitState::Invalid => "Invalid",
+            };
+            tracing::trace!("[JoinOperator::commit] Current state: {}", state_name);
+
+            // Capture state name BEFORE replace for error reporting
+            let previous_state_name = state_name;
             let mut state = std::mem::replace(&mut self.commit_state, JoinCommitState::Invalid);
             match &mut state {
                 JoinCommitState::Idle => {
+                    tracing::trace!("[JoinOperator::commit] Idle -> Eval");
                     self.commit_state = JoinCommitState::Eval {
                         eval_state: deltas.clone().into(),
                     }
@@ -726,7 +765,16 @@ impl IncrementalOperator for JoinOperator {
                     };
                 }
                 JoinCommitState::Invalid => {
-                    panic!("Invalid join commit state");
+                    panic!(
+                        "[JoinOperator::commit] Invalid state reached! previous_state={}, \
+                        left_storage_id={}, right_storage_id={}, \
+                        input_deltas: left_changes={}, right_changes={}",
+                        previous_state_name,
+                        self.left_storage_id(),
+                        self.right_storage_id(),
+                        deltas.left.changes.len(),
+                        deltas.right.changes.len()
+                    );
                 }
             }
         }
