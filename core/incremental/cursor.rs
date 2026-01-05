@@ -90,6 +90,13 @@ impl MaterializedViewCursor {
         })
     }
 
+    /// Get mutable access to the underlying btree cursor.
+    /// Used for operations like count() that need direct btree access.
+    /// Note: This returns the committed btree data only, not uncommitted changes.
+    pub fn btree_cursor_mut(&mut self) -> &mut dyn CursorTrait {
+        self.btree_cursor.as_mut()
+    }
+
     /// Compute transaction changes lazily on first access
     fn ensure_tx_changes_computed(&mut self) -> Result<IOResult<()>> {
         // Check if we've already processed the current state
