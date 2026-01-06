@@ -416,14 +416,19 @@ do_execsql_test_on_specific_db {:memory:} matview-projections {
 3|4|7|22|3}
 
 do_execsql_test_on_specific_db {:memory:} matview-rollback-insert {
+    -- Test: Create table and matview in same transaction
+    -- (matview should see table created in same uncommitted transaction)
+    BEGIN;
     CREATE TABLE t(a INTEGER, b INTEGER);
     INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
 
     CREATE MATERIALIZED VIEW v AS
         SELECT * FROM t WHERE b > 15;
+    COMMIT;
 
     SELECT * FROM v ORDER BY a;
 
+    -- Test: Rollback behavior
     BEGIN;
     INSERT INTO t VALUES (4, 40), (5, 50);
     SELECT * FROM v ORDER BY a;
