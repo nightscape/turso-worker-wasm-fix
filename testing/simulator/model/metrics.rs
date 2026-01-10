@@ -27,6 +27,7 @@ pub struct Remaining {
     pub setval: u32,
     pub sequence_info: Vec<(String, i64, i64)>,
     pub create_matview: u32,
+    pub drop_matview: u32,
     pub enable_cdc: u32,
 }
 
