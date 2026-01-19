@@ -2734,3 +2734,315 @@ mod tests {
         );
     }
 }
+
+/// Tests for concurrent IVM operations.
+///
+/// These tests verify thread safety of IVM operations under concurrent access.
+/// Related to: https://github.com/tursodatabase/turso/issues/1552
+#[cfg(all(shuttle, test))]
+mod shuttle_ivm_tests {
+    use crate::io::MemoryIO;
+    use crate::sync::Arc;
+    use crate::thread;
+    use crate::{Database, DatabaseOpts, OpenFlags};
+
+    fn create_test_db_with_views() -> Arc<Database> {
+        let io = Arc::new(MemoryIO::new());
+        Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::default(),
+            DatabaseOpts {
+                enable_views: true,
+                enable_strict: false,
+                enable_load_extension: false,
+                enable_encryption: false,
+                enable_index_method: false,
+                enable_autovacuum: false,
+                enable_triggers: false,
+                enable_attach: false,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Test concurrent INSERTs triggering IVM on the same materialized view.
+    ///
+    /// This test reproduces the bug described in IVM-CONCURRENCY-BUG.md:
+    /// When two concurrent write operations both trigger IVM on the same
+    /// materialized view, the B-tree's overflow cell ordering invariant
+    /// can be violated.
+    ///
+    /// The assertion at btree.rs checks that overflow cells are sequential:
+    /// ```
+    /// turso_assert!(overflow_cell.index + 1 == cell_idx, "multiple overflow cells...")
+    /// ```
+    ///
+    /// This fails when:
+    /// 1. Thread A inserts at cell_idx=N, page overflows, creates overflow cell at index N
+    /// 2. Thread B inserts at cell_idx=M (where M != N+1), tries to create overflow cell
+    /// 3. Assertion fails because M != N+1
+    #[test]
+    fn concurrent_ivm_inserts_overflow_cell_ordering() {
+        shuttle::check_random(
+            || {
+                let db = create_test_db_with_views();
+
+                // Setup: create table and materialized view
+                let setup_conn = db.connect().unwrap();
+                setup_conn
+                    .execute("CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT)")
+                    .unwrap();
+                setup_conn
+                    .execute("CREATE MATERIALIZED VIEW events_view AS SELECT id, data FROM events")
+                    .unwrap();
+                setup_conn.close().unwrap();
+
+                // Spawn multiple threads doing concurrent inserts
+                // Each insert triggers IVM on the same materialized view
+                // Note: Keep these numbers small for shuttle (deterministic scheduler has limited stack)
+                let num_threads = 2;
+                let inserts_per_thread = 3;
+
+                let mut handles = vec![];
+                for thread_id in 0..num_threads {
+                    let db_clone = db.clone();
+                    let handle = thread::spawn(move || {
+                        let conn = db_clone.connect().unwrap();
+                        for i in 0..inserts_per_thread {
+                            let id = thread_id * 1000 + i;
+                            let sql = format!(
+                                "INSERT INTO events (id, data) VALUES ({}, 'thread_{}_item_{}')",
+                                id, thread_id, i
+                            );
+                            // This may fail with BUSY, which is acceptable
+                            let _ = conn.execute(&sql);
+                        }
+                        conn.close().unwrap();
+                    });
+                    handles.push(handle);
+                }
+
+                // Wait for all threads - if the bug manifests, one will panic with:
+                // "multiple overflow cells can only occur when a parent overflows..."
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+
+                // Verify data integrity if we get here
+                let verify_conn = db.connect().unwrap();
+                let mut count = 0i64;
+                let mut stmt = verify_conn
+                    .query("SELECT COUNT(*) FROM events_view")
+                    .unwrap()
+                    .unwrap();
+                stmt.run_with_row_callback(|row| {
+                    count = row.get_value(0).as_int().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                // Some inserts may have failed due to BUSY, but we should have some data
+                assert!(count > 0, "Should have inserted some rows");
+            },
+            100, // Keep iterations low for shuttle's stack limits
+        );
+    }
+
+    /// Test concurrent INSERTs with a simple view (no aggregation).
+    ///
+    /// This is a minimal test that should work within shuttle's stack limits.
+    #[test]
+    fn concurrent_ivm_simple_view() {
+        shuttle::check_random(
+            || {
+                let db = create_test_db_with_views();
+
+                let setup_conn = db.connect().unwrap();
+                setup_conn
+                    .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value INTEGER)")
+                    .unwrap();
+                setup_conn
+                    .execute("CREATE MATERIALIZED VIEW items_view AS SELECT id, value FROM items")
+                    .unwrap();
+                setup_conn.close().unwrap();
+
+                // Minimal workload for shuttle
+                let num_threads = 2;
+                let inserts_per_thread = 2;
+
+                let mut handles = vec![];
+                for thread_id in 0..num_threads {
+                    let db_clone = db.clone();
+                    let handle = thread::spawn(move || {
+                        let conn = db_clone.connect().unwrap();
+                        for i in 0..inserts_per_thread {
+                            let id = thread_id * 1000 + i;
+                            let sql =
+                                format!("INSERT INTO items (id, value) VALUES ({}, {})", id, i);
+                            let _ = conn.execute(&sql);
+                        }
+                        conn.close().unwrap();
+                    });
+                    handles.push(handle);
+                }
+
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            },
+            100, // Fewer iterations to avoid stack issues
+        );
+    }
+}
+
+/// Non-shuttle concurrent IVM tests that can run with standard `cargo test`.
+///
+/// These tests use std::thread directly and are useful for reproducing the
+/// IVM concurrency bug without the shuttle infrastructure.
+#[cfg(test)]
+mod concurrent_ivm_tests {
+    use crate::io::MemoryIO;
+    use crate::sync::Arc;
+    use crate::{Database, DatabaseOpts, OpenFlags};
+    use std::thread;
+
+    fn create_test_db_with_views() -> Arc<Database> {
+        let io = Arc::new(MemoryIO::new());
+        Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::default(),
+            DatabaseOpts {
+                enable_views: true,
+                enable_strict: false,
+                enable_load_extension: false,
+                enable_encryption: false,
+                enable_index_method: false,
+                enable_autovacuum: false,
+                enable_triggers: false,
+                enable_attach: false,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Test concurrent INSERTs triggering IVM on the same materialized view.
+    ///
+    /// This test reproduces the bug described in IVM-CONCURRENCY-BUG.md.
+    /// Expected behavior:
+    /// - In debug builds: panics with "multiple overflow cells can only occur..."
+    /// - In release builds: may cause silent data corruption
+    ///
+    /// If this test passes without panic, the IVM concurrency bug has been fixed.
+    #[test]
+    #[ignore] // Enable when testing the bug - may panic or hang
+    fn test_concurrent_ivm_inserts() {
+        let db = create_test_db_with_views();
+
+        // Setup: create table and materialized view
+        let setup_conn = db.connect().unwrap();
+        setup_conn
+            .execute("CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT)")
+            .unwrap();
+        setup_conn
+            .execute("CREATE MATERIALIZED VIEW events_view AS SELECT id, data FROM events")
+            .unwrap();
+        setup_conn.close().unwrap();
+
+        // Spawn multiple threads doing concurrent inserts
+        let num_threads = 4;
+        let inserts_per_thread = 100;
+
+        let mut handles = vec![];
+        for thread_id in 0..num_threads {
+            let db_clone = db.clone();
+            let handle = thread::spawn(move || {
+                let conn = db_clone.connect().unwrap();
+                for i in 0..inserts_per_thread {
+                    let id = thread_id * 1000 + i;
+                    let sql = format!(
+                        "INSERT INTO events (id, data) VALUES ({id}, 'thread_{thread_id}_item_{i}')"
+                    );
+                    // Ignore BUSY errors - we're testing concurrent access
+                    let _ = conn.execute(&sql);
+                }
+                conn.close().unwrap();
+            });
+            handles.push(handle);
+        }
+
+        // Wait for all threads
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // Verify we can still query the view
+        let verify_conn = db.connect().unwrap();
+        let mut count = 0i64;
+        let mut stmt = verify_conn
+            .query("SELECT COUNT(*) FROM events_view")
+            .unwrap()
+            .unwrap();
+        stmt.run_with_row_callback(|row| {
+            count = row.get_value(0).as_int().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(count > 0, "Should have inserted some rows, got {count}");
+    }
+
+    /// Stress test with more threads and aggregation to maximize IVM contention.
+    #[test]
+    #[ignore] // Enable when testing the bug
+    fn test_concurrent_ivm_stress() {
+        for iteration in 0..10 {
+            let db = create_test_db_with_views();
+
+            let setup_conn = db.connect().unwrap();
+            setup_conn
+                .execute(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, value INTEGER, category TEXT)",
+                )
+                .unwrap();
+            setup_conn
+                .execute(
+                    "CREATE MATERIALIZED VIEW items_summary AS \
+                     SELECT category, COUNT(*) as cnt FROM items GROUP BY category",
+                )
+                .unwrap();
+            setup_conn.close().unwrap();
+
+            let num_threads = 8;
+            let inserts_per_thread = 50;
+
+            let mut handles = vec![];
+            for thread_id in 0..num_threads {
+                let db_clone = db.clone();
+                let handle = thread::spawn(move || {
+                    let conn = db_clone.connect().unwrap();
+                    for i in 0..inserts_per_thread {
+                        let id = thread_id * 1000 + i;
+                        let category = format!("cat_{}", thread_id % 3);
+                        let sql = format!(
+                            "INSERT INTO items (id, value, category) VALUES ({}, {}, '{}')",
+                            id,
+                            i * 10,
+                            category
+                        );
+                        let _ = conn.execute(&sql);
+                    }
+                    conn.close().unwrap();
+                });
+                handles.push(handle);
+            }
+
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            println!("Iteration {iteration} completed successfully");
+        }
+    }
+}
