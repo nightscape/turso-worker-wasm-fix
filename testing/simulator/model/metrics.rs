@@ -27,7 +27,6 @@ pub struct Remaining {
     pub setval: u32,
     pub sequence_info: Vec<(String, i64, i64)>,
     pub create_matview: u32,
-    pub drop_matview: u32,
     pub enable_cdc: u32,
 }
 
@@ -240,7 +239,7 @@ impl Display for InteractionStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Read: {}, Insert: {}, Delete: {}, Update: {}, Create: {}, CreateIndex: {}, Drop: {}, Begin: {}, Commit: {}, Rollback: {}, Alter Table: {}, Drop Index: {}, CreateSeq: {}, DropSeq: {}, Nextval: {}, Setval: {}, CreateMatview: {}, DropMatview: {}",
+            "Read: {}, Insert: {}, Delete: {}, Update: {}, Create: {}, CreateIndex: {}, Drop: {}, Begin: {}, Commit: {}, Rollback: {}, Alter Table: {}, Drop Index: {}, CreateSeq: {}, DropSeq: {}, Nextval: {}, Setval: {}, CreateMatview: {}, DropMatview: {}, EnableCDC: {}",
             self.select_count,
             self.insert_count,
             self.delete_count,
@@ -259,6 +258,7 @@ impl Display for InteractionStats {
             self.setval_count,
             self.create_matview_count,
             self.drop_matview_count,
+            self.enable_cdc_count,
         )
     }
 }
