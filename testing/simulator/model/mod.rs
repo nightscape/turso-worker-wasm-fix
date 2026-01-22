@@ -897,6 +897,7 @@ impl Shadow for Insert {
                 table,
                 values,
                 on_conflict,
+                ..
             } => {
                 let table_name = table.clone();
 
