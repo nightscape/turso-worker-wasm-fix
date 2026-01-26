@@ -3272,11 +3272,9 @@ mod concurrent_ivm_tests {
                     for i in 0..inserts_per_thread {
                         let id = thread_id * 1000 + i;
                         let category = format!("cat_{}", thread_id % 3);
+                        let value = i * 10;
                         let sql = format!(
-                            "INSERT INTO items (id, value, category) VALUES ({}, {}, '{}')",
-                            id,
-                            i * 10,
-                            category
+                            "INSERT INTO items (id, value, category) VALUES ({id}, {value}, '{category}')"
                         );
                         let _ = conn.execute(&sql);
                     }

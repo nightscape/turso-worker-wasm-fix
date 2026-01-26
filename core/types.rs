@@ -3222,12 +3222,6 @@ impl CallbackId {
     }
 }
 
-impl Default for CallbackId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Event data for materialized view change callbacks.
 /// Provides both the changes and the schema metadata needed to interpret them.
 ///

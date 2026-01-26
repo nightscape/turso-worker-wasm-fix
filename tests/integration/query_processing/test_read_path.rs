@@ -692,7 +692,7 @@ fn test_cte_with_set_operations(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 rows.push(row.get_values().cloned().collect::<Vec<_>>());
             }
             StepResult::Done => break,
-            StepResult::IO => stmt.run_once()?,
+            StepResult::IO => stmt._io().step()?,
             _ => panic!("Unexpected step result"),
         }
     }
@@ -711,7 +711,7 @@ fn test_cte_with_set_operations(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 rows.push(row.get_values().cloned().collect::<Vec<_>>());
             }
             StepResult::Done => break,
-            StepResult::IO => stmt.run_once()?,
+            StepResult::IO => stmt._io().step()?,
             _ => panic!("Unexpected step result"),
         }
     }
@@ -729,7 +729,7 @@ fn test_cte_with_set_operations(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 rows.push(row.get_values().cloned().collect::<Vec<_>>());
             }
             StepResult::Done => break,
-            StepResult::IO => stmt.run_once()?,
+            StepResult::IO => stmt._io().step()?,
             _ => panic!("Unexpected step result"),
         }
     }

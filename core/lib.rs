@@ -16,6 +16,8 @@ pub mod index_method;
 pub mod io;
 #[cfg(all(feature = "json", any(feature = "fuzz", feature = "bench")))]
 pub mod json;
+#[cfg(all(feature = "json", not(any(feature = "fuzz", feature = "bench"))))]
+mod json;
 #[cfg(all(
     test,
     feature = "fs",
@@ -23,8 +25,6 @@ pub mod json;
     any(not(target_os = "windows"), feature = "experimental_win_iocp")
 ))]
 mod multiprocess_tests;
-#[cfg(all(feature = "json", not(any(feature = "fuzz", feature = "bench"))))]
-mod json;
 pub mod mvcc;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub mod numeric;
@@ -576,6 +576,12 @@ static DATABASE_MANAGER: LazyLock<Arc<parking_lot::Mutex<HashMap<DatabaseKey, Re
 pub fn clear_database_registry() {
     DATABASE_MANAGER.lock().clear();
 }
+/// Type alias for change callback entries to reduce type complexity.
+type ChangeCallbackEntry = (
+    types::CallbackId,
+    Option<std::collections::HashSet<String>>, // relation filter (None = all)
+    Arc<dyn Fn(&types::RelationChangeEvent) + Send + Sync>,
+);
 
 /// The `Database` object contains per database file state that is shared
 /// between multiple connections.
