@@ -2728,6 +2728,54 @@ do_execsql_test_on_specific_db {:memory:} matview-recreate-after-drop {
  1|3
  2|3}
 
+# Test SELECT *, derived_columns in materialized views with CTEs
+do_execsql_test_on_specific_db {:memory:} matview-select-star-with-derived-columns {
+    CREATE TABLE items (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sort_key TEXT NOT NULL DEFAULT 'a0',
+        depth INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
+        properties TEXT NOT NULL DEFAULT '{}'
+    );
+
+    INSERT INTO items (id, name, parent_id, properties) VALUES
+        ('item1', 'FirstItem', 'root', '{"sequence": "2", "color": "red"}'),
+        ('item2', 'SecondItem', 'root', '{"sequence": "1", "color": "blue"}'),
+        ('item3', 'ThirdItem', 'other', '{"sequence": "3", "color": "green"}');
+
+    CREATE MATERIALIZED VIEW items_with_derived AS
+    WITH children AS (SELECT * FROM items WHERE parent_id = 'root')
+    SELECT *,
+        json_extract(properties, '$.sequence') AS seq,
+        json_extract(properties, '$.color') AS color_val
+    FROM children;
+
+    -- Schema should have 8 columns: id, name, sort_key, depth, parent_id, properties, seq, color_val
+    SELECT COUNT(*) FROM pragma_table_info('items_with_derived');
+
+    -- Derived columns should have correct values (not positional garbage)
+    SELECT id, name, seq, color_val FROM items_with_derived ORDER BY id;
+} {8
+item1|FirstItem|2|red
+item2|SecondItem|1|blue}
+
+# Test SELECT *, derived_columns directly from table (no CTE)
+do_execsql_test_on_specific_db {:memory:} matview-select-star-derived-no-cte {
+    CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, price INTEGER);
+    INSERT INTO products VALUES (1, 'Widget', 100), (2, 'Gadget', 250);
+
+    CREATE MATERIALIZED VIEW products_with_tax AS
+    SELECT *, price * 0.1 AS tax, price * 1.1 AS total
+    FROM products;
+
+    -- Should have 5 columns: id, name, price, tax, total
+    SELECT COUNT(*) FROM pragma_table_info('products_with_tax');
+
+    SELECT id, name, price, tax, total FROM products_with_tax ORDER BY id;
+} {5
+1|Widget|100|10.0|110.0
+2|Gadget|250|25.0|275.0}
 
 # ===== CHAINED MATERIALIZED VIEW REACTIVITY TESTS =====
 # These tests verify that when MatView B depends on MatView A,
@@ -4321,6 +4369,55 @@ A|D
 B|C
 B|D
 C|D}
+
+# Test SELECT *, derived_columns in materialized views with CTEs
+do_execsql_test_on_specific_db {:memory:} matview-select-star-with-derived-columns {
+    CREATE TABLE items (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sort_key TEXT NOT NULL DEFAULT 'a0',
+        depth INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
+        properties TEXT NOT NULL DEFAULT '{}'
+    );
+
+    INSERT INTO items (id, name, parent_id, properties) VALUES
+        ('item1', 'First Item', 'root', '{"sequence": "2", "color": "red"}'),
+        ('item2', 'Second Item', 'root', '{"sequence": "1", "color": "blue"}'),
+        ('item3', 'Third Item', 'other', '{"sequence": "3", "color": "green"}');
+
+    CREATE MATERIALIZED VIEW items_with_derived AS
+    WITH children AS (SELECT * FROM items WHERE parent_id = 'root')
+    SELECT *,
+        json_extract(properties, '$.sequence') AS seq,
+        json_extract(properties, '$.color') AS color_val
+    FROM children;
+
+    -- Schema should have 8 columns: id, name, sort_key, depth, parent_id, properties, seq, color_val
+    SELECT COUNT(*) FROM pragma_table_info('items_with_derived');
+
+    -- Derived columns should have correct values (not positional garbage)
+    SELECT id, name, seq, color_val FROM items_with_derived ORDER BY id;
+} {8
+item1|First Item|2|red
+item2|Second Item|1|blue}
+
+# Test SELECT *, derived_columns directly from table (no CTE)
+do_execsql_test_on_specific_db {:memory:} matview-select-star-derived-no-cte {
+    CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, price INTEGER);
+    INSERT INTO products VALUES (1, 'Widget', 100), (2, 'Gadget', 250);
+
+    CREATE MATERIALIZED VIEW products_with_tax AS
+    SELECT *, price * 0.1 AS tax, price * 1.1 AS total
+    FROM products;
+
+    -- Should have 5 columns: id, name, price, tax, total
+    SELECT COUNT(*) FROM pragma_table_info('products_with_tax');
+
+    SELECT id, name, price, tax, total FROM products_with_tax ORDER BY id;
+} {5
+1|Widget|100|10.0|110.0
+2|Gadget|250|25.0|275.0}
 
  # ===== CHAINED MATERIALIZED VIEW REACTIVITY TESTS =====
  # These tests verify that when MatView B depends on MatView A,

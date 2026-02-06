@@ -1875,23 +1875,75 @@ pub fn extract_view_columns(
                 // For recursive CTEs, this is the first SELECT before UNION/UNION ALL
                 if let ast::OneSelect::Select {
                     columns: cte_select_columns,
+                    from: cte_from,
                     ..
                 } = &cte.select.body.select
                 {
-                    let col_names: Vec<String> = cte_select_columns
-                        .iter()
-                        .filter_map(|rc| match rc {
+                    // Collect tables referenced in the CTE's FROM clause for star expansion
+                    let cte_from_tables: Vec<(String, Option<String>)> = if let Some(from) =
+                        cte_from
+                    {
+                        let mut ft = Vec::new();
+                        if let ast::SelectTable::Table(qn, alias, _) = from.select.as_ref() {
+                            let tname = normalize_ident(qn.name.as_str());
+                            let talias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
+                            ft.push((tname, talias));
+                        }
+                        for join in &from.joins {
+                            if let ast::SelectTable::Table(qn, alias, _) = join.table.as_ref() {
+                                let tname = normalize_ident(qn.name.as_str());
+                                let talias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
+                                ft.push((tname, talias));
+                            }
+                        }
+                        ft
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut col_names: Vec<String> = Vec::new();
+                    for rc in cte_select_columns.iter() {
+                        match rc {
                             ast::ResultColumn::Expr(expr, alias) => {
-                                // Use alias if present, otherwise extract name from expression
-                                alias
+                                if let Some(name) = alias
                                     .as_ref()
                                     .map(|a| normalize_ident(a.name().as_str()))
                                     .or_else(|| extract_column_name_from_expr(expr))
+                                {
+                                    col_names.push(name);
+                                }
                             }
-                            ast::ResultColumn::Star => None, // Can't extract specific names from *
-                            ast::ResultColumn::TableStar(_) => None,
-                        })
-                        .collect();
+                            ast::ResultColumn::Star => {
+                                for (tname, _) in &cte_from_tables {
+                                    if let Some(table_obj) = schema.get_table(tname) {
+                                        for col in table_obj.columns() {
+                                            if let Some(name) = &col.name {
+                                                col_names.push(name.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ast::ResultColumn::TableStar(tref) => {
+                                let ref_name = normalize_ident(tref.as_str());
+                                let resolved = cte_from_tables
+                                    .iter()
+                                    .find(|(tname, talias)| {
+                                        *tname == ref_name || talias.as_deref() == Some(&ref_name)
+                                    })
+                                    .map(|(tname, _)| tname.as_str());
+                                if let Some(tname) = resolved {
+                                    if let Some(table_obj) = schema.get_table(tname) {
+                                        for col in table_obj.columns() {
+                                            if let Some(name) = &col.name {
+                                                col_names.push(name.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !col_names.is_empty() {
                         cte_columns.insert(cte_name.clone(), col_names);
                     }
