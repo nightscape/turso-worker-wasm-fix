@@ -2527,27 +2527,8 @@ impl DbspCompiler {
                     (left.as_ref(), right.as_ref())
                 {
                     // Resolve both column names to indices
-                    let left_idx = schema
-                        .columns
-                        .iter()
-                        .position(|c| c.name == left_col.name)
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!(
-                                "Column '{}' not found in schema for filter",
-                                left_col.name
-                            ))
-                        })?;
-
-                    let right_idx = schema
-                        .columns
-                        .iter()
-                        .position(|c| c.name == right_col.name)
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!(
-                                "Column '{}' not found in schema for filter",
-                                right_col.name
-                            ))
-                        })?;
+                    let left_idx = Self::resolve_column_index(left_col, schema)?;
+                    let right_idx = Self::resolve_column_index(right_col, schema)?;
 
                     match op {
                         BinaryOperator::Equals => Ok(FilterPredicate::ColumnEquals {
@@ -2600,16 +2581,7 @@ impl DbspCompiler {
                     (left.as_ref(), right.as_ref())
                 {
                     // Column-to-literal comparisons
-                    let column_idx = schema
-                        .columns
-                        .iter()
-                        .position(|c| c.name == col.name)
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!(
-                                "Column '{}' not found in schema for filter",
-                                col.name
-                            ))
-                        })?;
+                    let column_idx = Self::resolve_column_index(col, schema)?;
 
                     match op {
                         BinaryOperator::Equals => Ok(FilterPredicate::Equals {
@@ -2682,16 +2654,7 @@ impl DbspCompiler {
             LogicalExpr::IsNull { expr, negated } => {
                 // Extract column index from the inner expression
                 if let LogicalExpr::Column(col) = expr.as_ref() {
-                    let column_idx = schema
-                        .columns
-                        .iter()
-                        .position(|c| c.name == col.name)
-                        .ok_or_else(|| {
-                            LimboError::ParseError(format!(
-                                "Column '{}' not found in schema for IS NULL filter",
-                                col.name
-                            ))
-                        })?;
+                    let column_idx = Self::resolve_column_index(col, schema)?;
 
                     if *negated {
                         Ok(FilterPredicate::IsNotNull { column_idx })
@@ -2707,6 +2670,44 @@ impl DbspCompiler {
             _ => Err(LimboError::ParseError(format!(
                 "Unsupported filter expression: {expr:?}"
             ))),
+        }
+    }
+
+    /// Resolve a column reference to its index in the schema, considering table
+    /// qualifiers to disambiguate columns with the same name (e.g. self-joins).
+    fn resolve_column_index(col: &Column, schema: &LogicalSchema) -> Result<usize> {
+        if let Some(ref table) = col.table {
+            // Strip database prefix if present (e.g. "main.customers" -> "customers")
+            let table_name = table
+                .rsplit_once('.')
+                .map(|(_, t)| t)
+                .unwrap_or(table.as_str());
+            // Qualified: match on both table_alias (or table) and name
+            schema
+                .columns
+                .iter()
+                .position(|c| {
+                    c.name == col.name
+                        && (c.table_alias.as_deref() == Some(table_name)
+                            || c.table.as_deref() == Some(table_name))
+                })
+                .ok_or_else(|| {
+                    LimboError::ParseError(format!(
+                        "Column '{}.{}' not found in schema for filter",
+                        table, col.name
+                    ))
+                })
+        } else {
+            schema
+                .columns
+                .iter()
+                .position(|c| c.name == col.name)
+                .ok_or_else(|| {
+                    LimboError::ParseError(format!(
+                        "Column '{}' not found in schema for filter",
+                        col.name
+                    ))
+                })
         }
     }
 }

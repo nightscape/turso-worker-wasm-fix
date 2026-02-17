@@ -637,6 +637,17 @@ impl IncrementalView {
                 }
             }
         }
+        // Detect self-joined tables (same table under multiple aliases)
+        let mut alias_count: HashMap<String, usize> = HashMap::default();
+        for (_alias, table_name) in aliases.iter() {
+            *alias_count.entry(table_name.clone()).or_insert(0) += 1;
+        }
+        let self_joined_tables: HashSet<String> = alias_count
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(name, _)| name)
+            .collect();
+
         // Extract WHERE conditions for this SELECT
         let where_expr = if let ast::OneSelect::Select {
             where_clause: Some(ref where_expr),
@@ -656,6 +667,17 @@ impl IncrementalView {
         // Extract and store table-specific conditions from the WHERE clause
         if let Some(ref where_expr) = where_expr {
             for table_name in table_map.keys() {
+                let conditions = table_conditions.get_mut(table_name).ok_or_else(|| {
+                    LimboError::InternalError(
+                        "table_conditions should have entry for table_name".to_string(),
+                    )
+                })?;
+                if self_joined_tables.contains(table_name) {
+                    // Self-joined table: conditions reference different aliases of the same
+                    // table. We must fetch all rows; the circuit handles filtering post-join.
+                    conditions.push(None);
+                    continue;
+                }
                 let all_tables: Vec<String> = table_map.keys().cloned().collect();
                 let table_specific_condition = Self::extract_conditions_for_table(
                     where_expr,
@@ -664,13 +686,7 @@ impl IncrementalView {
                     &all_tables,
                     schema,
                 );
-                // Only add if there's actually a condition for this table
                 if let Some(condition) = table_specific_condition {
-                    let conditions = table_conditions.get_mut(table_name).ok_or_else(|| {
-                        LimboError::InternalError(
-                            "table_conditions should have entry for table_name".to_string(),
-                        )
-                    })?;
                     conditions.push(Some(condition));
                 }
             }
