@@ -334,6 +334,70 @@ mod tests {
 
     use crate::incremental::operator::{create_dbsp_state_index, DbspStateCursors};
 
+    /// Verify that every table row has a matching index entry by scanning the
+    /// table and seeking each row's key in the index. Returns the number of
+    /// verified rows.
+    fn verify_index_integrity(pager: &Arc<Pager>, cursors: &mut DbspStateCursors) -> usize {
+        pager.io.block(|| cursors.table_cursor.rewind()).unwrap();
+        let mut count = 0;
+
+        loop {
+            if cursors.table_cursor.is_empty() {
+                break;
+            }
+
+            let record = loop {
+                match cursors.table_cursor.record().unwrap() {
+                    IOResult::Done(r) => break r,
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            };
+            let record = record.unwrap().to_owned();
+            let values: Vec<Value> = record.get_values_owned().unwrap();
+
+            let rowid = loop {
+                match cursors.table_cursor.rowid().unwrap() {
+                    IOResult::Done(r) => break r.unwrap(),
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            };
+
+            // Build the index key: first 3 columns (operator_id, zset_id, element_id)
+            let index_key: Vec<Value> = values[..3].to_vec();
+            let index_record = ImmutableRecord::from_values(&index_key, index_key.len());
+
+            let seek_result = pager
+                .io
+                .block(|| {
+                    cursors.index_cursor.seek(
+                        SeekKey::IndexKey(&index_record),
+                        SeekOp::GE { eq_only: true },
+                    )
+                })
+                .unwrap();
+
+            assert!(
+                matches!(seek_result, SeekResult::Found),
+                "Index entry not found for table rowid={rowid}, key={index_key:?}"
+            );
+
+            // Verify the index entry points to the correct rowid
+            let index_rowid = pager
+                .io
+                .block(|| cursors.index_cursor.rowid())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                index_rowid, rowid,
+                "Index rowid mismatch: expected {rowid}, got {index_rowid}"
+            );
+
+            count += 1;
+            pager.io.block(|| cursors.table_cursor.next()).unwrap();
+        }
+        count
+    }
+
     fn create_test_pager() -> (Arc<Pager>, i64, i64) {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let db = Database::open_file(io.clone(), ":memory:").unwrap();

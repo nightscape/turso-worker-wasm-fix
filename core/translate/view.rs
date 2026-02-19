@@ -233,7 +233,10 @@ pub fn translate_create_materialized_view(
         }
 
         // Destroy DBSP indexes
-        let dbsp_indexes: Vec<_> = resolver.schema().get_indices(&dbsp_table_name_str).collect();
+        let dbsp_indexes: Vec<_> = resolver
+            .schema()
+            .get_indices(&dbsp_table_name_str)
+            .collect();
         for index in dbsp_indexes {
             program.emit_insn(Insn::Destroy {
                 db: 0,
