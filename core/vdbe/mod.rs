@@ -2114,6 +2114,17 @@ impl Program {
         mv_store: Option<&Arc<MvStore>>,
         rollback: bool,
     ) -> Result<IOResult<()>> {
+        if self.connection.get_tx_state() == TransactionState::None {
+            // No need to do any work here if not in tx
+            return Ok(IOResult::Done(()));
+        }
+        if self.connection.is_nested_stmt() {
+            // We don't want to commit on nested statements. Let parent handle it.
+            // This must be checked before apply_view_deltas to avoid deadlocking on
+            // view Mutex locks that the outer populate_from_table already holds.
+            return Ok(IOResult::Done(()));
+        }
+
         // Apply view deltas with I/O handling
         match self.apply_view_deltas(program_state, rollback, &pager)? {
             IOResult::IO(io) => return Ok(IOResult::IO(io)),
