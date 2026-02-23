@@ -8480,16 +8480,22 @@ fn _insert_into_cell(
         payload.len() + CELL_PTR_SIZE_BYTES <= free
     };
     if !enough_space {
-        #[cfg(debug_assertions)]
-        {
-            if let Some(overflow_cell) = page.overflow_cells.last() {
-                turso_assert!(overflow_cell.index + 1 == cell_idx, "multiple overflow cells can only occur when a parent overflows during balancing as divider cells are inserted into it. those cells should always be in-order and sequential");
-            }
-        }
-        page.overflow_cells.push(OverflowCell {
-            index: cell_idx,
-            payload: Pin::new(Vec::from(payload)),
-        });
+        // Insert overflow cell in sorted position by index. Multiple overflow cells
+        // can occur during balancing (divider cell insertion into parent) and during
+        // IVM persistence writes (when a previous insert's balance didn't complete
+        // before the next insert targets the same page). The balance routine at
+        // balance_non_root sorts overflow cells before redistribution, but inserting
+        // in sorted order here keeps the invariant consistent throughout.
+        let insert_pos = page
+            .overflow_cells
+            .partition_point(|oc| oc.index < cell_idx);
+        page.overflow_cells.insert(
+            insert_pos,
+            OverflowCell {
+                index: cell_idx,
+                payload: Pin::new(Vec::from(payload)),
+            },
+        );
         return Ok(());
     }
     turso_assert_less_than_or_equal!(
