@@ -80,7 +80,6 @@ pub enum WriteRow {
     },
     InsertIndex {
         rowid: i64,
-        needs_seek: bool,
     },
     UpdateExisting {
         rowid: i64,
@@ -206,7 +205,7 @@ impl WriteRow {
                     // The cursor position may have been invalidated after I/O yields.
                     let index_values = index_key.clone();
                     let index_record =
-                        ImmutableRecord::from_values(&index_values, index_values.len());
+                        ImmutableRecord::from_values(&index_values, index_values.len())?;
                     let res = return_if_io!(cursors.index_cursor.seek(
                         SeekKey::IndexKey(&index_record),
                         SeekOp::GE { eq_only: true }
@@ -265,36 +264,24 @@ impl WriteRow {
                     let btree_key = BTreeKey::new_table_rowid(rowid_val, Some(&immutable_record));
 
                     return_if_io!(cursors.table_cursor.insert(&btree_key));
-                    *self = WriteRow::InsertIndex {
-                        rowid: rowid_val,
-                        needs_seek: true,
-                    };
+                    *self = WriteRow::InsertIndex { rowid: rowid_val };
                 }
-                WriteRow::InsertIndex { rowid, needs_seek } if *needs_seek => {
-                    // Re-seek the index cursor to ensure it's positioned correctly.
-                    // Cursor position is not preserved across I/O yields.
+                WriteRow::InsertIndex { rowid } => {
+                    // Always re-seek the index cursor before inserting.
+                    // Cursor position and internal write state are NOT preserved
+                    // across I/O yields — the PageStack gets cleared but the
+                    // BTreeCursor's CursorState is not reset (issue #4089).
                     let mut index_values = index_key.clone();
                     index_values.push(Value::from_i64(*rowid));
                     let index_record =
-                        ImmutableRecord::from_values(&index_values, index_values.len());
+                        ImmutableRecord::from_values(&index_values, index_values.len())?;
 
                     return_if_io!(cursors.index_cursor.seek(
                         SeekKey::IndexKey(&index_record),
                         SeekOp::GE { eq_only: false }
                     ));
-                    *needs_seek = false;
-                }
-                WriteRow::InsertIndex { rowid, .. } => {
-                    // For has_rowid indexes, we need to append the rowid to the index key
-                    // Use the function parameter index_key directly
-                    let mut index_values = index_key.clone();
-                    index_values.push(Value::from_i64(*rowid));
 
-                    // Create the index record with the rowid appended
-                    let index_record =
-                        ImmutableRecord::from_values(&index_values, index_values.len())?;
                     let index_btree_key = BTreeKey::new_index_key(&index_record);
-
                     return_if_io!(cursors.index_cursor.insert(&index_btree_key));
                     *self = WriteRow::Done;
                 }
@@ -302,6 +289,12 @@ impl WriteRow {
                     rowid,
                     final_weight,
                 } => {
+                    // Re-seek the table cursor. Cursor position may be
+                    // invalidated by I/O yields (issue #4089).
+                    return_if_io!(cursors
+                        .table_cursor
+                        .seek(SeekKey::TableRowId(*rowid), SeekOp::GE { eq_only: true }));
+
                     // Build the complete record with weight
                     let mut complete_record = record_values.clone();
                     complete_record.push(Value::from_i64(*final_weight as i64));
@@ -529,8 +522,8 @@ mod tests {
     ///
     /// Verifies that InsertIndex re-seeks the index cursor before inserting.
     /// After an I/O yield during the table insert, the index cursor may have been
-    /// repositioned by other operations. The `needs_seek` flag ensures the cursor
-    /// is re-positioned to the correct key before the index insert happens.
+    /// repositioned by other operations. InsertIndex always re-seeks before
+    /// inserting to handle this (see issue #4089).
     #[test]
     fn test_write_row_stale_index_cursor_after_simulated_io_yield() {
         let (pager, table_root, index_root) = create_test_pager();
@@ -609,7 +602,8 @@ mod tests {
             })
             .unwrap();
 
-        // Step 3: Resume from InsertIndex with needs_seek=true (the state after InsertNew's table insert).
+        // Step 3: Resume from InsertIndex (the state after InsertNew's table insert).
+        // InsertIndex always re-seeks before inserting to handle stale cursor state.
         let index_key = vec![
             Value::from_i64(op_id),
             Value::from_i64(zset_id),
@@ -621,10 +615,7 @@ mod tests {
             Value::from_i64(new_elem_id),
             Value::Null,
         ];
-        let mut wr = WriteRow::InsertIndex {
-            rowid,
-            needs_seek: true,
-        };
+        let mut wr = WriteRow::InsertIndex { rowid };
         pager
             .io
             .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))

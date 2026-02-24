@@ -1,144 +1,76 @@
-# Bug: "Invalid join commit state" panic in IVM with multiple materialized views
+# Bug: BTree cursor corruption in IVM with chained materialized views
 
 ## Summary
 
-When multiple materialized views with JOINs exist and CDC callbacks are active, inserting data can trigger a panic with "Invalid join commit state" in the JoinOperator during IVM (Incremental View Maintenance).
+When chained materialized views (a matview that JOINs with another matview) exist alongside other matviews with CDC callbacks active, inserts into base tables cause BTree cursor corruption during `JoinOperator::commit`. The cursor's `PageStack` has `current_page=-1` with an empty `loaded_pages` array.
+
+## Reproducer
+
+```bash
+cargo test --test integration_tests test_ivm_join_cursor_corruption_chained_watch_views -- --nocapture
+```
+
+**File**: `tests/integration/query_processing/test_ivm_join_cursor_corruption.rs`
+
+Panics consistently. Verified on macOS Darwin 25.3.0, local build from main.
 
 ## Stack Trace
 
 ```
-thread 'tokio-runtime-worker' panicked at core/incremental/join_operator.rs:730:21:
-Invalid join commit state
-stack backtrace:
-   ...
-   2: <turso_core::incremental::join_operator::JoinOperator as turso_core::incremental::operator::IncrementalOperator>::commit
-   3: turso_core::incremental::compiler::DbspNode::process_node
-   4: turso_core::incremental::compiler::DbspCircuit::execute_node
-   ...
-   7: turso_core::incremental::compiler::DbspCircuit::commit
-   8: turso_core::incremental::view::IncrementalView::merge_delta
-   9: turso_core::vdbe::Program::apply_view_deltas
-  10: turso_core::vdbe::Program::commit_txn
+core::panicking::panic_fmt
+turso_core::storage::btree::PageStack::top          (btree.rs:6684)
+turso_core::storage::btree::BTreeCursor::insert_into_page
+<BTreeCursor as CursorTrait>::insert
+turso_core::incremental::persistence::WriteRow::write_row  (persistence.rs:298)
+<JoinOperator as IncrementalOperator>::commit        (join_operator.rs:759)
+DbspNode::process_node                              (compiler.rs:476)
+DbspCircuit::execute_node                           (compiler.rs:891)  ← 4 levels deep
+DbspCircuit::execute_node                           (compiler.rs:872)
+DbspCircuit::execute_node                           (compiler.rs:993)
+DbspCircuit::execute_node                           (compiler.rs:872)
+DbspCircuit::run_circuit                            (compiler.rs:586)
+DbspCircuit::commit                                 (compiler.rs:680)
+IncrementalView::merge_delta                        (view.rs:1622)
+Program::apply_view_deltas                          (vdbe/mod.rs:1465)
+Program::commit_txn                                 (vdbe/mod.rs:1544)
 ```
 
-Sometimes preceded by:
+## Required conditions
+
+The bug requires **all** of these:
+
+1. **Chained matview dependencies**: A matview that JOINs with another matview (e.g., `watch_view_main` JOINs with `current_focus`)
+2. **Multiple other matviews**: A recursive CTE matview (`blocks_with_paths`) and a filter matview (`events_view_block`) competing for pager/cursor state
+3. **CDC callbacks active**
+4. **Sequential inserts** triggering IVM cascades across all views
+
+### Schema structure (3 dependency levels):
+
 ```
-assertion failed: self.current_page >= 0
-```
-at `core/storage/btree.rs:6373`
-
-## Root Cause Analysis
-
-The panic originates from the state machine pattern in `join_operator.rs`:
-
-```rust
-// Line 607
-let mut state = std::mem::replace(&mut self.commit_state, JoinCommitState::Invalid);
-match &mut state {
-    // ... process state ...
-    JoinCommitState::Invalid => {
-        panic!("Invalid join commit state");  // Line 730
-    }
-}
-```
-
-If an error/panic occurs during state processing (e.g., btree cursor assertion failure), the `commit_state` remains `Invalid`. On subsequent calls or retries, it hits the Invalid branch and panics.
-
-The underlying issue appears to be in the btree cursor state becoming corrupted (`current_page < 0`), which then cascades into the JoinOperator state corruption.
-
-## Reproduction Steps
-
-### Minimal SQL Schema
-
-```sql
--- Table 1: navigation_history
-CREATE TABLE navigation_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    region TEXT NOT NULL,
-    block_id TEXT,
-    timestamp TEXT DEFAULT (datetime('now'))
-);
-
--- Table 2: navigation_cursor
-CREATE TABLE navigation_cursor (
-    region TEXT PRIMARY KEY,
-    history_id INTEGER REFERENCES navigation_history(id)
-);
-
--- Initialize cursor
-INSERT INTO navigation_cursor (region, history_id) VALUES ('main', NULL);
-
--- Materialized view WITH JOIN
-CREATE MATERIALIZED VIEW current_focus AS
-SELECT nc.region, nh.block_id, nh.timestamp
-FROM navigation_cursor nc
-JOIN navigation_history nh ON nc.history_id = nh.id;
-
--- Table 3: blocks
-CREATE TABLE blocks (
-    id TEXT PRIMARY KEY,
-    parent_id TEXT NOT NULL,
-    content TEXT DEFAULT ''
-);
-
--- Materialized view with recursive CTE and JOIN
-CREATE MATERIALIZED VIEW blocks_with_paths AS
-WITH RECURSIVE paths AS (
-    SELECT id, parent_id, content, '/' || id as path
-    FROM blocks
-    WHERE parent_id LIKE 'holon-doc://%'
-
-    UNION ALL
-
-    SELECT b.id, b.parent_id, b.content, p.path || '/' || b.id as path
-    FROM blocks b
-    INNER JOIN paths p ON b.parent_id = p.id
-)
-SELECT * FROM paths;
+Level 0: blocks, events, navigation_cursor, navigation_history
+Level 1: blocks_with_paths (recursive CTE on blocks)
+         events_view_block (filter on events)
+         current_focus (JOIN on navigation tables)
+Level 2: watch_view_main (blocks INNER JOIN current_focus)
+         watch_view_sidebar (blocks INNER JOIN current_focus)
 ```
 
-### Trigger Sequence
+### NOT required (verified by passing tests):
+- Multiple level-1 matviews without chaining — even with 200+ inserts
+- Deeply nested hierarchies
+- Interleaved inserts across different tables
+- Re-entrant DB access from CDC callbacks
 
-```sql
--- 1. Insert initial data
-INSERT INTO blocks (id, parent_id, content) VALUES ('root-1', 'holon-doc://test.org', 'Root');
-INSERT INTO blocks (id, parent_id, content) VALUES ('child-1', 'root-1', 'Child');
+## Analysis
 
--- 2. Set up navigation (populates the JOIN view)
-INSERT INTO navigation_history (region, block_id) VALUES ('main', 'root-1');
-UPDATE navigation_cursor SET history_id = 1 WHERE region = 'main';
+During `apply_view_deltas`, BFS collects all transitively dependent views and processes them sequentially. For chained views, `execute_node` recurses 4 levels deep through the DBSP circuit graph. During this deep traversal, a BTree cursor's page stack is cleared but not re-pushed before the next `WriteRow::write_row` uses it.
 
--- 3. Query navigation (triggers the bug)
-SELECT history_id FROM navigation_cursor WHERE region = 'main';
-```
+### Secondary issue: `Invalid` state loop
 
-### Rust Reproducer
+`JoinOperator::commit()` uses `mem::replace(&mut self.commit_state, JoinCommitState::Invalid)` as a sentinel. If commit panics (as above), the state stays `Invalid`. The `return_and_restore_if_io!` macro restores on IO/Error but **not on panic**. All subsequent IVM updates to this operator immediately panic at the `Invalid` match arm — creating an infinite panic loop. In the Holon app, this produces 136 panics per startup.
 
-See `examples/turso_ivm_recursive_cte_join_repro.rs` for a complete Rust reproducer.
+## Potential fixes
 
-Run with:
-```bash
-cargo run --example turso_ivm_recursive_cte_join_repro
-```
-
-## Conditions
-
-The bug appears to require:
-1. Multiple materialized views with JOINs
-2. At least one recursive CTE materialized view with INNER JOIN
-3. CDC callbacks active via `set_view_change_callback()`
-4. Sequential operations that modify base tables
-
-## Potential Fix
-
-The `JoinCommitState::Invalid` pattern could be made more resilient:
-
-1. Instead of panicking on `Invalid`, restore to `Idle` state and retry
-2. Or use `Option<JoinCommitState>` with `take()` instead of `mem::replace` with Invalid sentinel
-3. Fix the underlying btree cursor state corruption that triggers the cascade
-
-## Environment
-
-- Turso version: (local build from main branch)
-- OS: macOS Darwin 25.3.0
-- Reproduction rate: Consistent when conditions are met
+1. **Fix cursor lifecycle**: Ensure BTree cursors are properly re-initialized per node in the cascading `execute_node` calls, not shared/reused across cascade levels
+2. **Reset on panic**: After catching a panic, reset `commit_state` to `Idle` (mitigates the infinite loop, doesn't fix root cause)
+3. **Replace sentinel pattern**: Use `Option<JoinCommitState>` with `take()` instead of `mem::replace` with `Invalid`

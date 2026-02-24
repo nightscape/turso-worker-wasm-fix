@@ -9,13 +9,13 @@ use sql_generation::model::query::predicate::expr_to_value;
 use sql_generation::model::query::select::SelectTable;
 use sql_generation::model::{
     query::{
+        Create, CreateIndex, CreateMaterializedView, CreateView, Delete, DropIndex,
+        DropMaterializedView, DropTable, DropView, Insert, Select,
         alter_table::{AlterTable, AlterTableType},
         pragma::Pragma,
         select::{CompoundOperator, FromClause, ResultColumn, SelectInner},
         transaction::{Begin, Commit, Rollback},
         update::{SetValue, Update},
-        Create, CreateIndex, CreateMaterializedView, CreateView, Delete, DropIndex,
-        DropMaterializedView, DropTable, DropView, Insert, Select,
     },
     table::{Column, ColumnType, Index, JoinTable, JoinType, SimValue, Table, TableContext},
     view::View,

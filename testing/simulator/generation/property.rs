@@ -13,6 +13,8 @@ use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, pick, pick_index},
     model::{
         query::{
+            Create, CreateIndex, CreateMaterializedView, CreateView, Delete, DropIndex,
+            DropMaterializedView, DropTable, DropView, Insert, Select,
             alter_table::{AlterTable, AlterTableType},
             predicate::Predicate,
             select::{CompoundOperator, CompoundSelect, ResultColumn, SelectBody, SelectInner},
@@ -40,10 +42,6 @@ use crate::{
         property::{Property, PropertyDiscriminants},
     },
     runner::env::SimulatorEnv,
-};
-use sql_generation::model::query::{
-    Create, CreateIndex, CreateMaterializedView, CreateView, Delete, DropIndex,
-    DropMaterializedView, DropTable, DropView, Insert, Select,
 };
 
 type PropertyQueryGenFunc<'a, R, G> =

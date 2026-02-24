@@ -28,6 +28,13 @@ use crate::Pager;
 
 use crate::{return_and_restore_if_io, return_if_io, LimboError, Result};
 use rustc_hash::FxHashMap as HashMap;
+
+/// Which side of a join a filter expression references.
+enum FilterSide {
+    LeftOnly,
+    RightOnly,
+    Cross,
+}
 use std::fmt::{self, Display, Formatter};
 
 // The state table has 5 columns: operator_id, zset_id, element_id, value, weight
@@ -1173,6 +1180,148 @@ impl DbspCompiler {
 
     /// Resolve join condition columns to determine which side each column belongs to.
     ///
+    /// Split a LogicalExpr into AND-conjuncts.
+    fn split_conjuncts(expr: &LogicalExpr) -> Vec<LogicalExpr> {
+        match expr {
+            LogicalExpr::BinaryExpr {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                let mut result = Self::split_conjuncts(left);
+                result.extend(Self::split_conjuncts(right));
+                result
+            }
+            other => vec![other.clone()],
+        }
+    }
+
+    /// Collect all Column references from a LogicalExpr.
+    fn collect_column_refs(expr: &LogicalExpr) -> Vec<&Column> {
+        match expr {
+            LogicalExpr::Column(col) => vec![col],
+            LogicalExpr::BinaryExpr { left, right, .. } => {
+                let mut refs = Self::collect_column_refs(left);
+                refs.extend(Self::collect_column_refs(right));
+                refs
+            }
+            LogicalExpr::UnaryExpr { expr, .. } => Self::collect_column_refs(expr),
+            LogicalExpr::IsNull { expr, .. } => Self::collect_column_refs(expr),
+            LogicalExpr::Like { expr, pattern, .. } => {
+                let mut refs = Self::collect_column_refs(expr);
+                refs.extend(Self::collect_column_refs(pattern));
+                refs
+            }
+            LogicalExpr::Between {
+                expr, low, high, ..
+            } => {
+                let mut refs = Self::collect_column_refs(expr);
+                refs.extend(Self::collect_column_refs(low));
+                refs.extend(Self::collect_column_refs(high));
+                refs
+            }
+            LogicalExpr::InList { expr, list, .. } => {
+                let mut refs = Self::collect_column_refs(expr);
+                for item in list {
+                    refs.extend(Self::collect_column_refs(item));
+                }
+                refs
+            }
+            LogicalExpr::ScalarFunction { args, .. } => {
+                let mut refs = Vec::new();
+                for arg in args {
+                    refs.extend(Self::collect_column_refs(arg));
+                }
+                refs
+            }
+            LogicalExpr::Cast { expr, .. } | LogicalExpr::Alias { expr, .. } => {
+                Self::collect_column_refs(expr)
+            }
+            LogicalExpr::Case {
+                expr,
+                when_then,
+                else_expr,
+            } => {
+                let mut refs = Vec::new();
+                if let Some(e) = expr {
+                    refs.extend(Self::collect_column_refs(e));
+                }
+                for (w, t) in when_then {
+                    refs.extend(Self::collect_column_refs(w));
+                    refs.extend(Self::collect_column_refs(t));
+                }
+                if let Some(e) = else_expr {
+                    refs.extend(Self::collect_column_refs(e));
+                }
+                refs
+            }
+            LogicalExpr::AggregateFunction { args, .. } => {
+                let mut refs = Vec::new();
+                for arg in args {
+                    refs.extend(Self::collect_column_refs(arg));
+                }
+                refs
+            }
+            LogicalExpr::Literal(_)
+            | LogicalExpr::InSubquery { .. }
+            | LogicalExpr::Exists { .. }
+            | LogicalExpr::ScalarSubquery(_) => vec![],
+        }
+    }
+
+    /// Classify which side of a join a filter expression references.
+    fn classify_filter_side(
+        expr: &LogicalExpr,
+        left_schema: &LogicalSchema,
+        right_schema: &LogicalSchema,
+    ) -> FilterSide {
+        let cols = Self::collect_column_refs(expr);
+        let mut refs_left = false;
+        let mut refs_right = false;
+
+        for col in &cols {
+            let in_left = left_schema
+                .find_column(&col.name, col.table.as_deref())
+                .is_some();
+            let in_right = right_schema
+                .find_column(&col.name, col.table.as_deref())
+                .is_some();
+            if in_left {
+                refs_left = true;
+            }
+            if in_right {
+                refs_right = true;
+            }
+        }
+
+        match (refs_left, refs_right) {
+            (true, false) => FilterSide::LeftOnly,
+            (false, true) => FilterSide::RightOnly,
+            _ => FilterSide::Cross,
+        }
+    }
+
+    /// Add a filter node on top of an existing node.
+    fn add_filter_node(
+        &mut self,
+        input_id: i64,
+        predicate: &LogicalExpr,
+        schema: &LogicalSchema,
+    ) -> Result<i64> {
+        let dbsp_predicate = Self::compile_expr(predicate)?;
+        let filter_predicate = Self::compile_filter_predicate(predicate, schema)?;
+        let executable: Box<dyn IncrementalOperator> =
+            Box::new(FilterOperator::new(filter_predicate));
+        let node_id = self.circuit.add_node(
+            DbspOperator::Filter {
+                predicate: dbsp_predicate,
+            },
+            vec![input_id],
+            executable,
+        );
+        Ok(node_id)
+    }
+
     /// Returns (left_column, left_index, right_column, right_index) where:
     /// - left_column/right_column are the Column references
     /// - left_index/right_index are the column indices in their respective schemas
@@ -1614,12 +1763,31 @@ impl DbspCompiler {
             }
             LogicalPlan::Join(join) => {
                 // Compile left and right inputs
-                let left_id = self.compile_plan(&join.left)?;
-                let right_id = self.compile_plan(&join.right)?;
+                let mut left_id = self.compile_plan(&join.left)?;
+                let mut right_id = self.compile_plan(&join.right)?;
 
                 // Get schemas from inputs
                 let left_schema = join.left.schema();
                 let right_schema = join.right.schema();
+
+                // Handle join filter conditions by pushing them down
+                let mut cross_side_filters = Vec::new();
+                if let Some(ref filter) = join.filter {
+                    let conjuncts = Self::split_conjuncts(filter);
+                    for conjunct in conjuncts {
+                        match Self::classify_filter_side(&conjunct, left_schema, right_schema) {
+                            FilterSide::LeftOnly => {
+                                left_id = self.add_filter_node(left_id, &conjunct, left_schema)?;
+                            }
+                            FilterSide::RightOnly => {
+                                right_id = self.add_filter_node(right_id, &conjunct, right_schema)?;
+                            }
+                            FilterSide::Cross => {
+                                cross_side_filters.push(conjunct);
+                            }
+                        }
+                    }
+                }
 
                 // Get column names from left and right
                 let left_columns: Vec<String> = left_schema.columns.iter()
@@ -1629,13 +1797,6 @@ impl DbspCompiler {
                     .map(|col| col.name.clone())
                     .collect();
 
-                // Check if there are any non-equijoin conditions in the filter
-                if join.filter.is_some() {
-                    return Err(LimboError::ParseError(
-                        "Non-equijoin conditions are not supported in materialized views. Only equality joins (=) are allowed.".to_string()
-                    ));
-                }
-
                 // Check if we have at least one equijoin condition
                 if join.on.is_empty() {
                     return Err(LimboError::ParseError(
@@ -1644,14 +1805,11 @@ impl DbspCompiler {
                 }
 
                 // Extract join key indices from join conditions
-                // For now, we only support equijoin conditions
                 let mut left_key_indices = Vec::new();
                 let mut right_key_indices = Vec::new();
                 let mut dbsp_on_exprs = Vec::new();
 
                 for (left_expr, right_expr) in &join.on {
-                    // Extract column indices from join expressions
-                    // We expect simple column references in join conditions
                     if let (LogicalExpr::Column(first_col), LogicalExpr::Column(second_col)) = (left_expr, right_expr) {
                         let (actual_left_col, actual_left_idx, actual_right_col, actual_right_idx) =
                             Self::resolve_join_columns(first_col, second_col, left_schema, right_schema)?;
@@ -1659,7 +1817,6 @@ impl DbspCompiler {
                         left_key_indices.push(actual_left_idx);
                         right_key_indices.push(actual_right_idx);
 
-                        // Convert to DBSP expressions
                         dbsp_on_exprs.push((
                             DbspExpr::Column(actual_left_col.name.clone()),
                             DbspExpr::Column(actual_right_col.name.clone())
@@ -1692,7 +1849,7 @@ impl DbspCompiler {
                 )?);
 
                 // Create join node
-                let node_id = self.circuit.add_node(
+                let mut node_id = self.circuit.add_node(
                     DbspOperator::Join {
                         join_type: operator_join_type,
                         on_exprs: dbsp_on_exprs,
@@ -1701,6 +1858,19 @@ impl DbspCompiler {
                     vec![left_id, right_id],
                     executable,
                 );
+
+                // Apply cross-side filters as a post-join filter
+                if !cross_side_filters.is_empty() {
+                    let combined = cross_side_filters.into_iter().reduce(|a, b| {
+                        LogicalExpr::BinaryExpr {
+                            left: Box::new(a),
+                            op: BinaryOperator::And,
+                            right: Box::new(b),
+                        }
+                    }).unwrap();
+                    node_id = self.add_filter_node(node_id, &combined, &join.schema)?;
+                }
+
                 Ok(node_id)
             }
             LogicalPlan::TableScan(scan) => {

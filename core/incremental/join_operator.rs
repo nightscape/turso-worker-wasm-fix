@@ -765,16 +765,23 @@ impl IncrementalOperator for JoinOperator {
                     };
                 }
                 JoinCommitState::Invalid => {
-                    panic!(
-                        "[JoinOperator::commit] Invalid state reached! previous_state={}, \
+                    // A previous panic (e.g., BTree cursor corruption during chained
+                    // matview cascades) left the state as Invalid via the mem::replace
+                    // sentinel. Recover by resetting to Idle so subsequent IVM updates
+                    // can proceed instead of entering an infinite panic loop.
+                    tracing::warn!(
+                        "[JoinOperator::commit] Recovering from Invalid state \
+                        (previous panic during commit). previous_state={}, \
                         left_storage_id={}, right_storage_id={}, \
-                        input_deltas: left_changes={}, right_changes={}",
+                        input_deltas: left_changes={}, right_changes={}. \
+                        Resetting to Idle.",
                         previous_state_name,
                         self.left_storage_id(),
                         self.right_storage_id(),
                         deltas.left.changes.len(),
                         deltas.right.changes.len()
                     );
+                    self.commit_state = JoinCommitState::Idle;
                 }
             }
         }

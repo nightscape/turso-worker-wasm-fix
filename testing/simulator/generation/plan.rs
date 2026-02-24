@@ -3,12 +3,12 @@ use std::{num::NonZeroUsize, vec};
 use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, frequency},
     model::query::{
-        Create, CreateMaterializedView, Insert,
-        transaction::{Begin, Commit},
+        Create, CreateMaterializedView, Insert, transaction::{Begin, Commit},
     },
 };
 
 use crate::{
+    SimulatorEnv,
     generation::{
         WeightedDistribution,
         property::PropertyDistribution,
@@ -23,7 +23,6 @@ use crate::{
         metrics::{InteractionStats, Remaining},
         property::Property,
     },
-    runner::env::SimulatorEnv,
 };
 
 impl InteractionPlan {

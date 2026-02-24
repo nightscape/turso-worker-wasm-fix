@@ -1262,13 +1262,23 @@ impl<'a> LogicalPlanBuilder<'a> {
     ) -> Result<()> {
         match expr {
             ast::Expr::Binary(lhs, ast::Operator::Equals, rhs) => {
-                // Check if this is an equijoin condition (left.col = right.col)
-                let left_expr = self.build_expr(lhs, left_schema)?;
-                let right_expr = self.build_expr(rhs, right_schema)?;
+                let combined_schema = self.combine_schemas(left_schema, right_schema)?;
+                let left_expr = self.build_expr(lhs, &combined_schema)?;
+                let right_expr = self.build_expr(rhs, &combined_schema)?;
 
-                // For simplicity, we'll check if one references left and one references right
-                // In a real implementation, we'd need more sophisticated column resolution
-                equijoins.push((left_expr, right_expr));
+                if matches!(
+                    (&left_expr, &right_expr),
+                    (LogicalExpr::Column(_), LogicalExpr::Column(_))
+                ) {
+                    equijoins.push((left_expr, right_expr));
+                } else {
+                    let filter_expr = LogicalExpr::BinaryExpr {
+                        left: Box::new(left_expr),
+                        op: BinaryOperator::Equals,
+                        right: Box::new(right_expr),
+                    };
+                    filters.push(filter_expr);
+                }
             }
             ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
                 // Recursively extract from AND conditions
