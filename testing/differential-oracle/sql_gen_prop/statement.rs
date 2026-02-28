@@ -27,7 +27,10 @@ use crate::utility::{
     AnalyzeStatement, ReindexStatement, VacuumStatement, analyze_for_schema, reindex_for_schema,
     vacuum,
 };
-use crate::view::{CreateViewStatement, DropViewStatement, create_view, drop_view_for_schema};
+use crate::view::{
+    CreateViewStatement, DropViewStatement, create_materialized_view, create_view,
+    drop_materialized_view_for_schema, drop_view_for_schema,
+};
 
 /// Context needed for statement generation.
 #[derive(Debug, Clone)]
@@ -63,6 +66,10 @@ pub enum SqlStatement {
     CreateView(CreateViewStatement),
     DropView(DropViewStatement),
 
+    // DDL - Materialized Views
+    CreateMaterializedView(CreateViewStatement),
+    DropMaterializedView(DropViewStatement),
+
     // DDL - Triggers
     CreateTrigger(CreateTriggerStatement),
     DropTrigger(DropTriggerStatement),
@@ -95,6 +102,8 @@ impl fmt::Display for SqlStatement {
             SqlStatement::DropIndex(s) => write!(f, "{s}"),
             SqlStatement::CreateView(s) => write!(f, "{s}"),
             SqlStatement::DropView(s) => write!(f, "{s}"),
+            SqlStatement::CreateMaterializedView(s) => write!(f, "{s}"),
+            SqlStatement::DropMaterializedView(s) => write!(f, "{s}"),
             SqlStatement::CreateTrigger(s) => write!(f, "{s}"),
             SqlStatement::DropTrigger(s) => write!(f, "{s}"),
             SqlStatement::Begin(s) => write!(f, "{s}"),
@@ -135,6 +144,8 @@ impl StatementKind {
                 | StatementKind::DropIndex
                 | StatementKind::CreateView
                 | StatementKind::DropView
+                | StatementKind::CreateMaterializedView
+                | StatementKind::DropMaterializedView
                 | StatementKind::CreateTrigger
                 | StatementKind::DropTrigger
         )
@@ -190,6 +201,10 @@ impl SqlGeneratorKind for StatementKind {
             StatementKind::CreateView => !schema.tables.is_empty(),
             StatementKind::DropView => true, // Can always generate DROP VIEW IF EXISTS
 
+            // DDL - Materialized View operations
+            StatementKind::CreateMaterializedView => !schema.tables.is_empty(),
+            StatementKind::DropMaterializedView => true,
+
             // DDL - Trigger operations
             StatementKind::CreateTrigger => !schema.tables.is_empty(),
             StatementKind::DropTrigger => true, // Can always generate DROP TRIGGER IF EXISTS
@@ -226,6 +241,10 @@ impl SqlGeneratorKind for StatementKind {
             // DDL - View operations
             StatementKind::CreateView => false,
             StatementKind::DropView => false,
+
+            // DDL - Materialized View operations
+            StatementKind::CreateMaterializedView => true,
+            StatementKind::DropMaterializedView => true,
 
             // DDL - Trigger operations
             StatementKind::CreateTrigger => false,
@@ -316,6 +335,14 @@ impl SqlGeneratorKind for StatementKind {
                 .boxed(),
             StatementKind::DropView => drop_view_for_schema(schema)
                 .prop_map(SqlStatement::DropView)
+                .boxed(),
+
+            // DDL - Materialized Views
+            StatementKind::CreateMaterializedView => create_materialized_view(schema)
+                .prop_map(SqlStatement::CreateMaterializedView)
+                .boxed(),
+            StatementKind::DropMaterializedView => drop_materialized_view_for_schema(schema)
+                .prop_map(SqlStatement::DropMaterializedView)
                 .boxed(),
 
             // DDL - Triggers

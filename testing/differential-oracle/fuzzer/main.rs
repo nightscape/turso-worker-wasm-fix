@@ -58,6 +58,10 @@ struct Args {
     /// Enable experimental MVCC mode.
     #[arg(long)]
     mvcc: bool,
+
+    /// Enable materialized view fuzzing (Turso IVM vs SQLite regular views).
+    #[arg(long)]
+    matview: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -94,6 +98,7 @@ struct ConfigRecord {
     num_statements: usize,
     generator: String,
     mvcc: bool,
+    matview: bool,
 }
 
 /// Summary written to the JSON report file.
@@ -112,6 +117,7 @@ impl ConfigRecord {
             num_statements: args.num_statements,
             generator: format!("{:?}", args.generator),
             mvcc: args.mvcc,
+            matview: args.matview,
         }
     }
 }
@@ -240,6 +246,7 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
             TreeMode::Simplified
         },
         mvcc: args.mvcc,
+        matview: args.matview,
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);

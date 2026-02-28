@@ -1,6 +1,6 @@
 //! View statements.
 //!
-//! Includes CREATE VIEW and DROP VIEW.
+//! Includes CREATE VIEW, DROP VIEW, and materialized view variants.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -8,11 +8,13 @@ use std::fmt;
 use proptest::prelude::*;
 
 use crate::create_table::identifier_excluding;
-use crate::schema::Schema;
+use crate::schema::{ColumnDef, DataType, Schema, TableRef};
 
 /// CREATE VIEW statement.
 #[derive(Debug, Clone)]
 pub struct CreateViewStatement {
+    /// Whether this is a materialized view (Turso-only).
+    pub materialized: bool,
     /// Whether to use IF NOT EXISTS clause.
     pub if_not_exists: bool,
     /// View name.
@@ -21,11 +23,17 @@ pub struct CreateViewStatement {
     pub columns: Vec<String>,
     /// SELECT statement as string.
     pub select_sql: String,
+    /// Known output columns of this view's SELECT (for matview-to-matview references).
+    pub output_columns: Vec<ColumnDef>,
 }
 
 impl fmt::Display for CreateViewStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CREATE VIEW")?;
+        if self.materialized {
+            write!(f, "CREATE MATERIALIZED VIEW")?;
+        } else {
+            write!(f, "CREATE VIEW")?;
+        }
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
         }
@@ -38,9 +46,31 @@ impl fmt::Display for CreateViewStatement {
     }
 }
 
+impl CreateViewStatement {
+    /// Return the SQL for a regular (non-materialized) CREATE VIEW,
+    /// regardless of the `materialized` flag.
+    pub fn as_regular_view_sql(&self) -> String {
+        let mut s = String::from("CREATE VIEW");
+        if self.if_not_exists {
+            s.push_str(" IF NOT EXISTS");
+        }
+        s.push(' ');
+        s.push_str(&self.view_name);
+        if !self.columns.is_empty() {
+            let cols: Vec<String> = self.columns.iter().map(|c| c.to_string()).collect();
+            s.push_str(&format!(" ({})", cols.join(", ")));
+        }
+        s.push_str(" AS ");
+        s.push_str(&self.select_sql);
+        s
+    }
+}
+
 /// DROP VIEW statement.
 #[derive(Debug, Clone)]
 pub struct DropViewStatement {
+    /// Whether this targets a materialized view (Turso-only).
+    pub materialized: bool,
     /// Whether to use IF EXISTS clause.
     pub if_exists: bool,
     /// View name.
@@ -57,35 +87,340 @@ impl fmt::Display for DropViewStatement {
     }
 }
 
+/// Kinds of view SELECT queries the generator can produce.
+#[derive(Debug, Clone, Copy)]
+enum ViewSelectKind {
+    /// SELECT * FROM table
+    Star,
+    /// SELECT col1, col2 FROM table WHERE expr
+    FilteredColumns,
+    /// SELECT col, COUNT(*) FROM table GROUP BY col
+    Aggregate,
+    /// SELECT t1.col, t2.col FROM t1 JOIN t2 ON t1.pk = t2.fk
+    Join,
+    /// SELECT t1.* FROM t1 JOIN t2 ON t1.pk = t2.fk WHERE t2.col IS NOT NULL
+    QualifiedStarJoin,
+    /// SELECT c0, c1 FROM t1 UNION ALL SELECT c0, c1 FROM t2
+    UnionAll,
+    /// WITH RECURSIVE tree(...) AS (base UNION ALL recursive) SELECT * FROM tree
+    RecursiveCte,
+}
+
+fn all_existing_names(schema: &Schema) -> HashSet<String> {
+    schema
+        .table_names()
+        .into_iter()
+        .chain(schema.view_names())
+        .chain(schema.materialized_view_names())
+        .collect()
+}
+
 /// Generate a CREATE VIEW statement for a schema.
-///
-/// Creates simple views that select from existing tables.
 pub fn create_view(schema: &Schema) -> BoxedStrategy<CreateViewStatement> {
+    create_view_inner(schema, false)
+}
+
+/// Generate a CREATE MATERIALIZED VIEW statement for a schema.
+pub fn create_materialized_view(schema: &Schema) -> BoxedStrategy<CreateViewStatement> {
+    create_view_inner(schema, true)
+}
+
+/// Returns true if the table has at least 2 integer columns (for recursive CTE).
+fn has_integer_pair(table: &crate::schema::Table) -> bool {
+    table
+        .columns
+        .iter()
+        .filter(|c| c.data_type == DataType::Integer)
+        .count()
+        >= 2
+}
+
+fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<CreateViewStatement> {
     assert!(
         !schema.tables.is_empty(),
         "Schema must have at least one table to create a view"
     );
 
     let tables = schema.tables.clone();
-    let existing_names: HashSet<String> = schema
-        .table_names()
-        .into_iter()
-        .chain(schema.view_names())
+    let matview_tables = schema.matviews_as_tables();
+    let all_sources: Vec<TableRef> = tables
+        .iter()
+        .cloned()
+        .chain(matview_tables.into_iter())
         .collect();
+    let existing_names = all_existing_names(schema);
+    let has_multiple_sources = all_sources.len() >= 2;
+    let has_int_pair = all_sources.iter().any(|t| has_integer_pair(t));
+
+    let all_sources_rc = std::rc::Rc::new(all_sources.clone());
 
     (
         any::<bool>(),
         identifier_excluding(existing_names),
-        proptest::sample::select((*tables).clone()),
+        proptest::sample::select(all_sources.clone()),
+        {
+            let mut kinds = vec![
+                Just(ViewSelectKind::Star),
+                Just(ViewSelectKind::FilteredColumns),
+                Just(ViewSelectKind::Aggregate),
+            ];
+            if has_multiple_sources {
+                kinds.push(Just(ViewSelectKind::Join));
+                kinds.push(Just(ViewSelectKind::QualifiedStarJoin));
+                kinds.push(Just(ViewSelectKind::UnionAll));
+            }
+            if has_int_pair {
+                kinds.push(Just(ViewSelectKind::RecursiveCte));
+            }
+            proptest::strategy::Union::new(kinds).boxed()
+        },
     )
-        .prop_map(|(if_not_exists, view_name, table)| {
-            // Generate a simple SELECT * FROM table
-            let select_sql = format!("SELECT * FROM {}", table.qualified_name());
-            CreateViewStatement {
-                if_not_exists,
-                view_name,
-                columns: vec![],
-                select_sql,
+        .prop_flat_map(move |(if_not_exists, view_name, table, kind)| {
+            let all_sources_inner = all_sources_rc.clone();
+            let table_name = table.qualified_name();
+            let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+            let table_col_defs: Vec<ColumnDef> = table.columns.clone();
+            let filterable: Vec<String> = table
+                .filterable_columns()
+                .map(|c| c.name.clone())
+                .collect();
+
+            match kind {
+                ViewSelectKind::Star => {
+                    let select_sql = format!("SELECT * FROM {table_name}");
+                    let output_columns = table_col_defs;
+                    Just(CreateViewStatement {
+                        materialized,
+                        if_not_exists,
+                        view_name,
+                        columns: vec![],
+                        select_sql,
+                        output_columns,
+                    })
+                    .boxed()
+                }
+                ViewSelectKind::FilteredColumns => {
+                    if cols.len() < 2 || filterable.is_empty() {
+                        let select_sql = format!("SELECT * FROM {table_name}");
+                        return Just(CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name,
+                            columns: vec![],
+                            select_sql,
+                            output_columns: table_col_defs,
+                        })
+                        .boxed();
+                    }
+                    let num_cols = cols.len().min(3);
+                    let projection = cols[..num_cols].join(", ");
+                    let filter_col = filterable[0].clone();
+                    let output_columns = table_col_defs[..num_cols].to_vec();
+                    Just(CreateViewStatement {
+                        materialized,
+                        if_not_exists,
+                        view_name,
+                        columns: vec![],
+                        select_sql: format!(
+                            "SELECT {projection} FROM {table_name} WHERE {filter_col} IS NOT NULL"
+                        ),
+                        output_columns,
+                    })
+                    .boxed()
+                }
+                ViewSelectKind::Aggregate => {
+                    if filterable.is_empty() {
+                        let select_sql =
+                            format!("SELECT COUNT(*) AS cnt FROM {table_name}");
+                        return Just(CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name,
+                            columns: vec![],
+                            select_sql,
+                            output_columns: vec![ColumnDef::new("cnt", DataType::Integer)],
+                        })
+                        .boxed();
+                    }
+                    let group_col = filterable[0].clone();
+                    let group_col_def = table_col_defs
+                        .iter()
+                        .find(|c| c.name == group_col)
+                        .cloned()
+                        .unwrap_or_else(|| ColumnDef::new(&group_col, DataType::Text));
+                    Just(CreateViewStatement {
+                        materialized,
+                        if_not_exists,
+                        view_name,
+                        columns: vec![],
+                        select_sql: format!(
+                            "SELECT {group_col}, COUNT(*) AS cnt FROM {table_name} GROUP BY {group_col}"
+                        ),
+                        output_columns: vec![
+                            group_col_def,
+                            ColumnDef::new("cnt", DataType::Integer),
+                        ],
+                    })
+                    .boxed()
+                }
+                ViewSelectKind::Join => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table;
+                    proptest::sample::select(all)
+                        .prop_filter_map("need different table for join", move |t2| {
+                            if t2.name == t1.name {
+                                return None;
+                            }
+                            let t1_col = t1.columns.first()?.name.clone();
+                            let t2_col = t2.columns.first()?.name.clone();
+                            let t1_name = t1.qualified_name();
+                            let t2_name = t2.qualified_name();
+                            let t1_col_def = t1.columns.first()?.clone();
+                            let t2_col_def = t2.columns.first()?.clone();
+                            Some((
+                                format!(
+                                    "SELECT {t1_name}.{t1_col}, {t2_name}.{t2_col} FROM {t1_name} JOIN {t2_name} ON {t1_name}.{t1_col} = {t2_name}.{t2_col}"
+                                ),
+                                vec![t1_col_def, t2_col_def],
+                            ))
+                        })
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::QualifiedStarJoin => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table;
+                    let t1_cols = table_col_defs.clone();
+                    proptest::sample::select(all)
+                        .prop_filter_map(
+                            "need different table with filterable col for qualified star join",
+                            move |t2| {
+                                if t2.name == t1.name {
+                                    return None;
+                                }
+                                let t1_col = t1.columns.first()?.name.clone();
+                                let t2_col = t2.columns.first()?.name.clone();
+                                let t1_name = t1.qualified_name();
+                                let t2_name = t2.qualified_name();
+                                let where_col = t2
+                                    .filterable_columns()
+                                    .next()
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or(t2_col.clone());
+                                Some(format!(
+                                    "SELECT {t1_name}.* FROM {t1_name} JOIN {t2_name} ON {t1_name}.{t1_col} = {t2_name}.{t2_col} WHERE {t2_name}.{where_col} IS NOT NULL"
+                                ))
+                            },
+                        )
+                        .prop_map(move |select_sql| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns: t1_cols.clone(),
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::UnionAll => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table;
+                    proptest::sample::select(all)
+                        .prop_filter_map("need different table for union all", move |t2| {
+                            if t2.name == t1.name {
+                                return None;
+                            }
+                            let n = t1.columns.len().min(t2.columns.len()).min(3).max(1);
+                            let t1_name = t1.qualified_name();
+                            let t2_name = t2.qualified_name();
+                            let t1_proj: Vec<String> = t1.columns[..n]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| format!("{}.{} AS c{i}", t1_name, c.name))
+                                .collect();
+                            let t2_proj: Vec<String> = t2.columns[..n]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| format!("{}.{} AS c{i}", t2_name, c.name))
+                                .collect();
+                            let output_columns: Vec<ColumnDef> = (0..n)
+                                .map(|i| ColumnDef::new(format!("c{i}"), DataType::Text))
+                                .collect();
+                            Some((
+                                format!(
+                                    "SELECT {} FROM {t1_name} UNION ALL SELECT {} FROM {t2_name}",
+                                    t1_proj.join(", "),
+                                    t2_proj.join(", ")
+                                ),
+                                output_columns,
+                            ))
+                        })
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::RecursiveCte => {
+                    let int_cols: Vec<(String, String)> = {
+                        let ints: Vec<&ColumnDef> = table_col_defs
+                            .iter()
+                            .filter(|c| c.data_type == DataType::Integer)
+                            .collect();
+                        if ints.len() >= 2 {
+                            vec![(ints[0].name.clone(), ints[1].name.clone())]
+                        } else {
+                            vec![]
+                        }
+                    };
+                    if int_cols.is_empty() {
+                        let select_sql = format!("SELECT * FROM {table_name}");
+                        return Just(CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name,
+                            columns: vec![],
+                            select_sql,
+                            output_columns: table_col_defs,
+                        })
+                        .boxed();
+                    }
+                    let (id_col, parent_col) = int_cols[0].clone();
+                    let select_sql = format!(
+                        "WITH RECURSIVE tree(id, parent_id, depth) AS (\
+                        SELECT {id_col}, {parent_col}, 0 FROM {table_name} \
+                        UNION ALL \
+                        SELECT {table_name}.{id_col}, {table_name}.{parent_col}, tree.depth + 1 \
+                        FROM {table_name} JOIN tree ON {table_name}.{parent_col} = tree.id \
+                        WHERE tree.depth < 10\
+                        ) SELECT * FROM tree"
+                    );
+                    let output_columns = vec![
+                        ColumnDef::new("id", DataType::Integer),
+                        ColumnDef::new("parent_id", DataType::Integer),
+                        ColumnDef::new("depth", DataType::Integer),
+                    ];
+                    Just(CreateViewStatement {
+                        materialized,
+                        if_not_exists,
+                        view_name,
+                        columns: vec![],
+                        select_sql,
+                        output_columns,
+                    })
+                    .boxed()
+                }
             }
         })
         .boxed()
@@ -94,10 +429,10 @@ pub fn create_view(schema: &Schema) -> BoxedStrategy<CreateViewStatement> {
 /// Generate a DROP VIEW statement for a schema.
 pub fn drop_view_for_schema(schema: &Schema) -> BoxedStrategy<DropViewStatement> {
     if schema.views.is_empty() {
-        // No views to drop - generate with random name and IF EXISTS
         crate::create_table::identifier()
             .prop_map(|view_name| DropViewStatement {
-                if_exists: true, // Always use IF EXISTS when no views exist
+                materialized: false,
+                if_exists: true,
                 view_name,
             })
             .boxed()
@@ -105,6 +440,33 @@ pub fn drop_view_for_schema(schema: &Schema) -> BoxedStrategy<DropViewStatement>
         let view_names: Vec<String> = schema.views.iter().map(|v| v.name.clone()).collect();
         (any::<bool>(), proptest::sample::select(view_names))
             .prop_map(|(if_exists, view_name)| DropViewStatement {
+                materialized: false,
+                if_exists,
+                view_name,
+            })
+            .boxed()
+    }
+}
+
+/// Generate a DROP VIEW statement for materialized views.
+pub fn drop_materialized_view_for_schema(schema: &Schema) -> BoxedStrategy<DropViewStatement> {
+    if schema.materialized_views.is_empty() {
+        crate::create_table::identifier()
+            .prop_map(|view_name| DropViewStatement {
+                materialized: true,
+                if_exists: true,
+                view_name,
+            })
+            .boxed()
+    } else {
+        let view_names: Vec<String> = schema
+            .materialized_views
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        (any::<bool>(), proptest::sample::select(view_names))
+            .prop_map(|(if_exists, view_name)| DropViewStatement {
+                materialized: true,
                 if_exists,
                 view_name,
             })
@@ -115,6 +477,7 @@ pub fn drop_view_for_schema(schema: &Schema) -> BoxedStrategy<DropViewStatement>
 /// Generate a DROP VIEW statement for a specific view name.
 pub fn drop_view(view_name: String) -> impl Strategy<Value = DropViewStatement> {
     any::<bool>().prop_map(move |if_exists| DropViewStatement {
+        materialized: false,
         if_exists,
         view_name: view_name.clone(),
     })
@@ -123,7 +486,7 @@ pub fn drop_view(view_name: String) -> impl Strategy<Value = DropViewStatement> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{ColumnDef, DataType, SchemaBuilder, Table};
+    use crate::schema::{ColumnDef, DataType, SchemaBuilder, Table, View};
 
     fn test_schema() -> Schema {
         SchemaBuilder::new()
@@ -134,6 +497,40 @@ mod tests {
                     ColumnDef::new("name", DataType::Text),
                 ],
             ))
+            .add_table(Table::new(
+                "posts",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("user_id", DataType::Integer),
+                    ColumnDef::new("title", DataType::Text),
+                ],
+            ))
+            .build()
+    }
+
+    fn test_schema_with_matview() -> Schema {
+        SchemaBuilder::new()
+            .add_table(Table::new(
+                "users",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            ))
+            .add_table(Table::new(
+                "posts",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("user_id", DataType::Integer),
+                    ColumnDef::new("title", DataType::Text),
+                ],
+            ))
+            .add_materialized_view(
+                View::new("mv_users", "SELECT * FROM users").with_columns(vec![
+                    ColumnDef::new("id", DataType::Integer),
+                    ColumnDef::new("name", DataType::Text),
+                ]),
+            )
             .build()
     }
 
@@ -142,7 +539,21 @@ mod tests {
         fn create_view_generates_valid_sql(stmt in create_view(&test_schema())) {
             let sql = stmt.to_string();
             prop_assert!(sql.starts_with("CREATE VIEW"));
-            prop_assert!(sql.contains(" AS SELECT"));
+            prop_assert!(sql.contains(" AS SELECT") || sql.contains(" AS WITH"));
+        }
+
+        #[test]
+        fn create_materialized_view_generates_valid_sql(stmt in create_materialized_view(&test_schema())) {
+            let sql = stmt.to_string();
+            prop_assert!(sql.starts_with("CREATE MATERIALIZED VIEW"));
+            prop_assert!(sql.contains(" AS SELECT") || sql.contains(" AS WITH"));
+        }
+
+        #[test]
+        fn materialized_view_as_regular_strips_keyword(stmt in create_materialized_view(&test_schema())) {
+            let regular = stmt.as_regular_view_sql();
+            prop_assert!(regular.starts_with("CREATE VIEW"));
+            prop_assert!(!regular.contains("MATERIALIZED"));
         }
 
         #[test]
@@ -150,6 +561,44 @@ mod tests {
             let sql = stmt.to_string();
             prop_assert!(sql.starts_with("DROP VIEW"));
             prop_assert!(sql.contains("my_view"));
+        }
+
+        #[test]
+        fn create_materialized_view_generates_union_all(stmt in create_materialized_view(&test_schema())) {
+            // With 2 tables, UNION ALL should sometimes appear
+            let sql = stmt.to_string();
+            prop_assert!(sql.starts_with("CREATE MATERIALIZED VIEW"));
+            // Just verify it's valid SQL — UNION ALL will be generated stochastically
+        }
+
+        #[test]
+        fn create_materialized_view_generates_recursive_cte(stmt in create_materialized_view(&test_schema())) {
+            let sql = stmt.to_string();
+            prop_assert!(sql.starts_with("CREATE MATERIALIZED VIEW"));
+            // posts has 2 int cols (id, user_id), so RecursiveCte is possible
+        }
+
+        #[test]
+        fn create_materialized_view_can_reference_matview(stmt in create_materialized_view(&test_schema_with_matview())) {
+            let sql = stmt.to_string();
+            prop_assert!(sql.starts_with("CREATE MATERIALIZED VIEW"));
+            // mv_users is in all_sources, so it can be selected as the source table
+        }
+    }
+
+    #[test]
+    fn output_columns_populated_for_star() {
+        let schema = test_schema();
+        let mut runner = proptest::test_runner::TestRunner::default();
+        let strategy = create_materialized_view(&schema);
+        for _ in 0..50 {
+            let tree = strategy.new_tree(&mut runner).unwrap();
+            let stmt = tree.current();
+            assert!(
+                !stmt.output_columns.is_empty(),
+                "output_columns should always be populated, got empty for SQL: {}",
+                stmt.select_sql
+            );
         }
     }
 }

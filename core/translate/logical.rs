@@ -1480,15 +1480,21 @@ impl<'a> LogicalPlanBuilder<'a> {
                     }
                 }
                 ast::ResultColumn::TableStar(table) => {
-                    // Expand table.* to all columns from that table
                     let table_name = Self::name_to_string(table);
                     for col in &input_schema.columns {
-                        // Simple check - would need proper table tracking in real implementation
-                        proj_exprs.push(LogicalExpr::Column(Column::with_table(
-                            col.name.clone(),
-                            table_name.clone(),
-                        )));
-                        schema_columns.push(col.clone());
+                        let col_belongs_to_table =
+                            col.table.as_deref().map_or(false, |t| t == table_name)
+                                || col
+                                    .table_alias
+                                    .as_deref()
+                                    .map_or(false, |a| a == table_name);
+                        if col_belongs_to_table {
+                            proj_exprs.push(LogicalExpr::Column(Column::with_table(
+                                col.name.clone(),
+                                table_name.clone(),
+                            )));
+                            schema_columns.push(col.clone());
+                        }
                     }
                 }
             }
@@ -4478,6 +4484,34 @@ mod tests {
                         assert_eq!(join.join_type, JoinType::Inner);
                     }
                     _ => panic!("Expected Join under Projection"),
+                }
+            }
+            _ => panic!("Expected Projection at top level"),
+        }
+    }
+
+    #[test]
+    fn test_table_star_in_join_filters_columns() {
+        let schema = create_test_schema();
+        let sql = "SELECT u.* FROM users u JOIN orders o ON u.id = o.user_id WHERE o.amount > 100";
+        let plan = parse_and_build(sql, &schema).unwrap();
+
+        match plan {
+            LogicalPlan::Projection(proj) => {
+                // users has 4 columns (id, name, age, email) — NOT 8 (all joined)
+                assert_eq!(
+                    proj.exprs.len(),
+                    4,
+                    "TableStar should only include columns from the starred table"
+                );
+                assert_eq!(proj.schema.columns.len(), 4);
+                for col_info in &proj.schema.columns {
+                    assert_eq!(
+                        col_info.table.as_deref(),
+                        Some("users"),
+                        "All projected columns should belong to 'users', got {:?}",
+                        col_info.table
+                    );
                 }
             }
             _ => panic!("Expected Projection at top level"),

@@ -78,6 +78,9 @@ pub use utility::{AnalyzeStatement, ReindexStatement, VacuumStatement};
 pub use value::SqlValue;
 pub use view::{CreateViewStatement, DropViewStatement};
 
+// Re-export view strategies for matviews
+pub use view::{create_materialized_view, drop_materialized_view_for_schema};
+
 /// Strategies for generating SQL values and statements.
 pub mod strategies {
     // ALTER TABLE
@@ -127,7 +130,10 @@ pub mod strategies {
         blob_value, integer_value, null_value, real_value, text_value, value_for_type,
     };
     // Views
-    pub use crate::view::{create_view, drop_view, drop_view_for_schema};
+    pub use crate::view::{
+        create_materialized_view, create_view, drop_materialized_view_for_schema, drop_view,
+        drop_view_for_schema,
+    };
     // Triggers
     pub use crate::create_trigger::{
         create_trigger_for_schema, create_trigger_for_table, create_trigger_with_timing_event,

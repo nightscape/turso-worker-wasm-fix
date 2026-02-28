@@ -9,6 +9,7 @@
 //! 6. Re-introspecting schemas after DDL statements
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::panic::RefUnwindSafe;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ use turso_core::Database;
 use crate::generate::{GeneratorKind, PropTestBackend, SqlGenBackend, SqlGenerator};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{DifferentialOracle, OracleResult, QueryResult, check_differential};
+
 use crate::schema::SchemaIntrospector;
 pub use sql_gen::TreeMode;
 use sql_gen_prop::SqlValue;
@@ -51,6 +53,8 @@ pub struct SimConfig {
     pub tree_mode: TreeMode,
     /// Whether to enable MVCC mode.
     pub mvcc: bool,
+    /// Whether to enable materialized view fuzzing (Turso IVM vs SQLite regular views).
+    pub matview: bool,
 }
 
 impl Default for SimConfig {
@@ -66,6 +70,7 @@ impl Default for SimConfig {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
+            matview: false,
         }
     }
 }
@@ -196,7 +201,11 @@ impl Fuzzer {
 
         // Create Turso in-memory database using MemorySimIO
         let io = Arc::new(MemorySimIO::new(config.seed));
-        let opts = turso_core::DatabaseOpts::new().with_attach(true);
+        let mut opts = turso_core::DatabaseOpts::new().with_attach(true);
+
+        if config.matview {
+            opts = opts.with_views(true);
+        }
 
         let turso_db = Database::open_file_with_flags(
             io.clone(),
@@ -341,18 +350,120 @@ impl Fuzzer {
                     self.rng.borrow_mut().fill_bytes(&mut bytes);
                     bytes
                 };
-                Box::new(PropTestBackend::new(seed_bytes))
+                Box::new(PropTestBackend::new(seed_bytes, self.config.matview))
             }
         };
 
-        let mut schema = self.introspect_and_verify_schemas()?;
+        let mut matview_info: HashMap<String, Vec<sql_gen_prop::ColumnDef>> = HashMap::new();
+        let mut schema = self.introspect_and_verify_schemas(&matview_info)?;
 
         for i in 0..self.config.num_statements {
-            let stmt = generator.generate(&schema)?;
+            let stmt = generator.generate_with_matviews(&schema, &matview_info)?;
 
             if self.config.verbose {
                 let stmt_type = if stmt.is_ddl { "DDL" } else { "DML" };
                 tracing::info!("Statement {} [{}]: {}", i, stmt_type, stmt.sql);
+            }
+
+            if stmt.is_matview_ddl {
+                // Split execution: materialized DDL on Turso, regular view DDL on SQLite
+                let sqlite_sql = stmt
+                    .sqlite_sql
+                    .as_deref()
+                    .expect("matview DDL must have sqlite_sql");
+
+                if self.config.verbose {
+                    tracing::info!(
+                        "  Matview split: Turso='{}', SQLite='{}'",
+                        stmt.sql,
+                        sqlite_sql
+                    );
+                }
+
+                // Execute materialized DDL on Turso
+                let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &stmt.sql);
+                // Execute regular view DDL on SQLite
+                let sqlite_result =
+                    DifferentialOracle::execute_sqlite(&self.sqlite_conn, sqlite_sql);
+
+                match (&turso_result, &sqlite_result) {
+                    (QueryResult::Error(turso_err), QueryResult::Error(_)) => {
+                        // Both errored — not an oracle failure, just log it
+                        stats.errors += 1;
+                        executed_sql.push(format!("-- ERROR (both): {turso_err}"));
+                        tracing::warn!("Matview DDL error on both at {i}: {turso_err}");
+                    }
+                    (QueryResult::Error(turso_err), _) => {
+                        // Turso errored but SQLite succeeded — oracle failure
+                        stats.oracle_failures += 1;
+                        executed_sql.push(format!("-- FAILED: {}", stmt.sql));
+                        executed_sql.push(format!("-- SQLITE: {sqlite_sql}"));
+                        executed_sql.push(format!(
+                            "-- Turso errored but SQLite succeeded: {turso_err}"
+                        ));
+                        bail!(
+                            "Oracle failure at statement {i}: Turso errored on matview DDL but SQLite succeeded.\n  Turso SQL: {}\n  SQLite SQL: {}\n  Error: {turso_err}",
+                            stmt.sql,
+                            sqlite_sql
+                        );
+                    }
+                    (_, QueryResult::Error(sqlite_err)) => {
+                        // SQLite errored but Turso succeeded — also an oracle failure
+                        stats.oracle_failures += 1;
+                        executed_sql.push(format!("-- FAILED: {}", stmt.sql));
+                        executed_sql.push(format!("-- SQLITE: {sqlite_sql}"));
+                        executed_sql.push(format!(
+                            "-- SQLite errored but Turso succeeded: {sqlite_err}"
+                        ));
+                        bail!(
+                            "Oracle failure at statement {i}: SQLite errored on view DDL but Turso succeeded.\n  Turso SQL: {}\n  SQLite SQL: {}\n  Error: {sqlite_err}",
+                            stmt.sql,
+                            sqlite_sql
+                        );
+                    }
+                    _ => {
+                        stats.statements_executed += 1;
+                        executed_sql.push(stmt.sql.clone());
+                        executed_sql.push(format!("-- SQLITE: {sqlite_sql}"));
+
+                        // Track matview info
+                        if let Some(name) = extract_view_name_from_sql(&stmt.sql) {
+                            if stmt.sql.contains("CREATE") {
+                                matview_info.insert(
+                                    name,
+                                    stmt.matview_output_columns.clone().unwrap_or_default(),
+                                );
+                            } else {
+                                matview_info.remove(&name);
+                            }
+                        }
+                    }
+                }
+
+                schema = self
+                    .introspect_and_verify_schemas(&matview_info)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Schema mismatch after matview DDL statement {i} ({}): {e}",
+                            stmt.sql
+                        )
+                    })?;
+                continue;
+            }
+
+            // Skip ALTER TABLE when matviews exist.
+            // Turso rejects ALTER TABLE on matview base tables, and SQLite
+            // validates ALL views during ALTER TABLE (even on unrelated tables),
+            // so prior DROP/RENAME that broke a view in SQLite causes spurious
+            // failures. Safest to skip all ALTER TABLE while matviews are active.
+            if !matview_info.is_empty() && stmt.sql.to_uppercase().starts_with("ALTER TABLE") {
+                stats.statements_executed += 1;
+                executed_sql.push(format!("-- SKIPPED (matviews active): {}", stmt.sql));
+                tracing::debug!(
+                    "Skipping ALTER TABLE at {i}: matviews active ({})",
+                    matview_info.len()
+                );
+                continue;
             }
 
             // Execute on both databases and check oracle.
@@ -416,12 +527,14 @@ impl Fuzzer {
             }
 
             if stmt.is_ddl {
-                schema = self.introspect_and_verify_schemas().map_err(|e| {
-                    anyhow::anyhow!(
-                        "Schema mismatch after DDL statement {i} ({}): {e}",
-                        stmt.sql
-                    )
-                })?;
+                schema = self
+                    .introspect_and_verify_schemas(&matview_info)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Schema mismatch after DDL statement {i} ({}): {e}",
+                            stmt.sql
+                        )
+                    })?;
                 tracing::debug!(
                     "Schema updated after DDL: {} tables, {} indexes",
                     schema.tables.len(),
@@ -497,7 +610,12 @@ impl Fuzzer {
     }
 
     /// Introspect schemas from both databases and verify they match.
-    fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
+    /// Matviews are filtered from Turso's table set (matviews appear as tables
+    /// in Turso but as views in SQLite, and views aren't introspected as tables).
+    fn introspect_and_verify_schemas(
+        &self,
+        matview_info: &HashMap<String, Vec<sql_gen_prop::ColumnDef>>,
+    ) -> Result<sql_gen::Schema> {
         let (turso_schema, sqlite_schema) = (
             SchemaIntrospector::from_turso_with_attached(&self.turso_conn)
                 .context("Failed to introspect Turso schema (with attached)")?,
@@ -505,13 +623,15 @@ impl Fuzzer {
                 .context("Failed to introspect SQLite schema (with attached)")?,
         );
 
-        // Verify table names match (using qualified names to distinguish databases)
-        let turso_tables: std::collections::HashSet<_> = turso_schema
+        // Verify table names match (using qualified names to distinguish databases).
+        // Matviews appear as tables in Turso but as views in SQLite, so filter them out.
+        let turso_tables: HashSet<_> = turso_schema
             .tables
             .iter()
             .map(|t| t.qualified_name())
+            .filter(|name| !matview_info.contains_key(name))
             .collect();
-        let sqlite_tables: std::collections::HashSet<_> = sqlite_schema
+        let sqlite_tables: HashSet<_> = sqlite_schema
             .tables
             .iter()
             .map(|t| t.qualified_name())
@@ -544,8 +664,12 @@ impl Fuzzer {
             );
         }
 
-        // Verify each table's columns and strict flags match
-        for turso_table in turso_schema.tables.iter() {
+        // Verify each table's columns and strict flags match (skip matviews)
+        for turso_table in turso_schema
+            .tables
+            .iter()
+            .filter(|t| !matview_info.contains_key(&t.qualified_name()))
+        {
             let sqlite_table = sqlite_schema
                 .tables
                 .iter()
@@ -613,6 +737,30 @@ impl Fuzzer {
     }
 }
 
+/// Extract the view name from a CREATE [MATERIALIZED] VIEW or DROP VIEW SQL string.
+fn extract_view_name_from_sql(sql: &str) -> Option<String> {
+    let upper = sql.to_uppercase();
+    // Find the position after VIEW [IF NOT EXISTS] / [IF EXISTS]
+    let view_pos = upper.find("VIEW")?;
+    let after_view = &sql[view_pos + 4..].trim_start();
+    let after_clauses = if after_view.to_uppercase().starts_with("IF NOT EXISTS") {
+        after_view[13..].trim_start()
+    } else if after_view.to_uppercase().starts_with("IF EXISTS") {
+        after_view[9..].trim_start()
+    } else {
+        after_view
+    };
+    // The next token is the view name (may be followed by space, paren, or AS)
+    let name = after_clauses
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+        .next()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 fn push_warning_comments(executed_sql: &mut Vec<String>, stmt_idx: usize, reason: &str) {
     for (line_idx, line) in reason.lines().enumerate() {
         executed_sql.push(format!(
@@ -646,6 +794,7 @@ mod tests {
             coverage: false,
             tree_mode: TreeMode::default(),
             mvcc: false,
+            matview: false,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
