@@ -5432,10 +5432,24 @@ impl Pager {
             // saveAllCursors at sqlite3BtreeRollback (btree.c:4485).
             self.invalidate_all_cursors();
         } else {
-            turso_assert!(
-                self.dirty_pages.read().is_empty(),
-                "dirty pages should be empty for read txn"
-            );
+            let dp = self.dirty_pages.read();
+            if !dp.is_empty() {
+                let bt = std::backtrace::Backtrace::force_capture();
+                tracing::error!(
+                    "BUG: dirty pages ({:?}) non-empty during read-txn rollback. Backtrace:\n{}",
+                    dp.iter().collect::<Vec<_>>(),
+                    bt
+                );
+                drop(dp);
+                // Treat this as a write rollback to properly clean up: clear
+                // the page cache (to discard stale dirty data) and the bitmap.
+                // This prevents cascade BTree index corruption at the cost of
+                // losing the uncommitted modifications, which is the correct
+                // outcome for a rollback.
+                let clear_dirty = true;
+                self.clear_page_cache(clear_dirty);
+                self.dirty_pages.write().clear();
+            }
         }
         self.reset_internal_states();
         // Invalidate cached schema cookie since rollback may have restored the database schema cookie

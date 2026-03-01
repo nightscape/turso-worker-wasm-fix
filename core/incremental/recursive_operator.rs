@@ -77,6 +77,10 @@ pub struct RecursiveOperator {
     seen_rows: HashMap<u64, i64>,
     /// Value hash -> net multiplicity for UNION distinct recursion
     seen_counts: HashMap<u64, isize>,
+    /// Value hash -> stack of assigned rowids for UNION ALL mode.
+    /// Inserts push, deletes pop — ensures delete deltas reference the same rowid
+    /// that was assigned when the row was originally inserted.
+    union_all_rowids: HashMap<u64, Vec<i64>>,
     /// Next rowid to assign for canonicalized rows
     next_rowid: i64,
 }
@@ -101,6 +105,7 @@ impl RecursiveOperator {
             accumulated_output: Delta::new(),
             seen_rows: HashMap::default(),
             seen_counts: HashMap::default(),
+            union_all_rowids: HashMap::default(),
             next_rowid: 1,
         }
     }
@@ -124,6 +129,7 @@ impl RecursiveOperator {
             accumulated_output: Delta::new(),
             seen_rows: HashMap::default(),
             seen_counts: HashMap::default(),
+            union_all_rowids: HashMap::default(),
             next_rowid: 1,
         }
     }
@@ -136,6 +142,7 @@ impl RecursiveOperator {
         self.accumulated_output = Delta::new();
         self.seen_rows.clear();
         self.seen_counts.clear();
+        self.union_all_rowids.clear();
         self.next_rowid = 1;
     }
 
@@ -235,7 +242,45 @@ impl RecursiveOperator {
 
     fn normalize_delta(&mut self, delta: Delta) -> Result<Delta> {
         if self.config.union_all {
-            return Ok(delta);
+            // For UNION ALL, we must assign unique rowids to inserts while ensuring
+            // that delete deltas reference the SAME rowid as the original insert.
+            // Without this, incremental updates (UPDATE/DELETE) would create new btree
+            // entries with negative weights instead of canceling existing ones.
+            let mut output = Delta::new();
+            for (row, weight) in delta.changes {
+                let value_hash = Hash128::hash_values(&row.values).as_u64();
+                let rowid = if weight < 0 {
+                    // Pop a previously-assigned rowid so the delete targets the correct btree entry
+                    if let Some(rowids) = self.union_all_rowids.get_mut(&value_hash) {
+                        if let Some(rowid) = rowids.pop() {
+                            if rowids.is_empty() {
+                                self.union_all_rowids.remove(&value_hash);
+                            }
+                            rowid
+                        } else {
+                            let rowid = self.next_rowid;
+                            self.next_rowid += 1;
+                            rowid
+                        }
+                    } else {
+                        let rowid = self.next_rowid;
+                        self.next_rowid += 1;
+                        rowid
+                    }
+                } else {
+                    let rowid = self.next_rowid;
+                    self.next_rowid += 1;
+                    self.union_all_rowids
+                        .entry(value_hash)
+                        .or_default()
+                        .push(rowid);
+                    rowid
+                };
+                output
+                    .changes
+                    .push((HashableRow::new(rowid, row.values), weight));
+            }
+            return Ok(output);
         }
 
         let mut output = Delta::new();

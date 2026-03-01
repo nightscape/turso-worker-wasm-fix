@@ -158,6 +158,55 @@ expect {
     b1|Child-B1|b
 }
 
+test ivm-recursive-counter-union-all {
+    CREATE MATERIALIZED VIEW gen5 AS
+    WITH RECURSIVE gen(n) AS (
+      SELECT 1 UNION ALL SELECT n+1 FROM gen WHERE n < 5
+    )
+    SELECT n FROM gen;
+
+    SELECT COUNT(*) FROM gen5;
+    SELECT * FROM gen5 ORDER BY n;
+}
+expect {
+    5
+    1
+    2
+    3
+    4
+    5
+}
+
+test ivm-recursive-counter-union-all-large {
+    CREATE MATERIALIZED VIEW gen50 AS
+    WITH RECURSIVE gen(n) AS (
+      SELECT 1 UNION ALL SELECT n+1 FROM gen WHERE n < 50
+    )
+    SELECT n FROM gen;
+
+    SELECT COUNT(*) FROM gen50;
+    SELECT MIN(n) FROM gen50;
+    SELECT MAX(n) FROM gen50;
+}
+expect {
+    50
+    1
+    50
+}
+
+test ivm-recursive-counter-union-distinct {
+    CREATE MATERIALIZED VIEW gen_union AS
+    WITH RECURSIVE gen(n) AS (
+      SELECT 1 UNION SELECT n+1 FROM gen WHERE n < 5
+    )
+    SELECT n FROM gen;
+
+    SELECT COUNT(*) FROM gen_union;
+}
+expect {
+    5
+}
+
 test ivm-chained-matview-cdc-update {
     CREATE TABLE items2 (id INTEGER PRIMARY KEY, group_id INTEGER, name TEXT);
     CREATE TABLE groups2 (id INTEGER PRIMARY KEY, active INTEGER);

@@ -1976,8 +1976,8 @@ pub fn extract_view_columns(
                         .db_name
                         .as_ref()
                         .map(|db| normalize_ident(db.as_str()));
+                    // Skip CTEs (already added during WITH processing)
                     if !seen_tables.contains(&table_name) {
-                        seen_tables.insert(table_name.clone());
                         tables.push(ViewTable {
                             name: table_name,
                             db_name,
@@ -1999,8 +1999,8 @@ pub fn extract_view_columns(
                             .db_name
                             .as_ref()
                             .map(|db| normalize_ident(db.as_str()));
+                        // Skip CTEs (already added during WITH processing)
                         if !seen_tables.contains(&table_name) {
-                            seen_tables.insert(table_name.clone());
                             tables.push(ViewTable {
                                 name: table_name,
                                 db_name,

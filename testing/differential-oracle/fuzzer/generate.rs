@@ -3,6 +3,8 @@
 //! Provides a trait-based interface to switch between different SQL generation
 //! backends (sql_gen and sql_gen_prop) via a config flag.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;

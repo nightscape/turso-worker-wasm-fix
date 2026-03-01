@@ -4,6 +4,7 @@ mod test_ddl;
 mod test_ephemeral_cleanup;
 mod test_hash_join_materialization;
 mod test_ivm_btree_overflow;
+mod test_ivm_dirty_pages;
 mod test_ivm_join_cursor_corruption;
 mod test_ivm_nested_join;
 mod test_ivm_selfjoin_where;

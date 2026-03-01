@@ -104,6 +104,8 @@ enum ViewSelectKind {
     UnionAll,
     /// WITH RECURSIVE tree(...) AS (base UNION ALL recursive) SELECT * FROM tree
     RecursiveCte,
+    /// WITH RECURSIVE gen(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM gen WHERE n < N) SELECT n FROM gen
+    RecursiveCounter,
 }
 
 fn all_existing_names(schema: &Schema) -> HashSet<String> {
@@ -163,6 +165,7 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                 Just(ViewSelectKind::Star),
                 Just(ViewSelectKind::FilteredColumns),
                 Just(ViewSelectKind::Aggregate),
+                Just(ViewSelectKind::RecursiveCounter),
             ];
             if has_multiple_sources {
                 kinds.push(Just(ViewSelectKind::Join));
@@ -420,6 +423,26 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                         output_columns,
                     })
                     .boxed()
+                }
+                ViewSelectKind::RecursiveCounter => {
+                    (3u32..=20u32)
+                        .prop_map(move |limit| {
+                            let select_sql = format!(
+                                "WITH RECURSIVE gen(n) AS (\
+                                SELECT 1 UNION ALL SELECT n+1 FROM gen WHERE n < {limit}\
+                                ) SELECT n FROM gen"
+                            );
+                            let output_columns = vec![ColumnDef::new("n", DataType::Integer)];
+                            CreateViewStatement {
+                                materialized,
+                                if_not_exists,
+                                view_name: view_name.clone(),
+                                columns: vec![],
+                                select_sql,
+                                output_columns,
+                            }
+                        })
+                        .boxed()
                 }
             }
         })

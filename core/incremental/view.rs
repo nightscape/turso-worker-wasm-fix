@@ -3017,7 +3017,8 @@ mod shuttle_ivm_tests {
             OpenFlags::default(),
             DatabaseOpts {
                 enable_views: true,
-                enable_strict: false,
+                enable_custom_types: false,
+                unsafe_testing: false,
                 enable_load_extension: false,
                 enable_encryption: false,
                 enable_index_method: false,
@@ -3178,7 +3179,8 @@ mod concurrent_ivm_tests {
             OpenFlags::default(),
             DatabaseOpts {
                 enable_views: true,
-                enable_strict: false,
+                enable_custom_types: false,
+                unsafe_testing: false,
                 enable_load_extension: false,
                 enable_encryption: false,
                 enable_index_method: false,
