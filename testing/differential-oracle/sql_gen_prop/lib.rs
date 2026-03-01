@@ -109,7 +109,7 @@ pub mod strategies {
     // DROP TABLE
     pub use crate::drop_table::{drop_table, drop_table_for_schema, drop_table_for_table};
     // INSERT
-    pub use crate::insert::insert_for_table;
+    pub use crate::insert::{insert_for_table, insert_or_replace_for_table, upsert_for_table};
     // SELECT
     pub use crate::select::select_for_table;
     // Statement union

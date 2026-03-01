@@ -98,6 +98,66 @@ expect {
     b|a|child
 }
 
+test ivm-recursive-multi-upsert-in-tx {
+    CREATE TABLE t6 (id TEXT PRIMARY KEY, pid TEXT, val TEXT);
+    CREATE MATERIALIZED VIEW mv6 AS
+      WITH RECURSIVE tree AS (
+        SELECT id, pid, val, '/' || id as path FROM t6 WHERE pid LIKE 'doc:%'
+        UNION ALL
+        SELECT c.id, c.pid, c.val, p.path || '/' || c.id FROM t6 c JOIN tree p ON c.pid = p.id
+      ) SELECT * FROM tree;
+
+    INSERT INTO t6 VALUES ('r', 'doc:d1', 'root');
+    INSERT INTO t6 VALUES ('a', 'r', 'child-a');
+    INSERT INTO t6 VALUES ('c', 'a', 'grandchild');
+
+    SELECT COUNT(*) FROM mv6;
+
+    BEGIN;
+    INSERT INTO t6 VALUES ('r', 'doc:d1', 'root-v2') ON CONFLICT(id) DO UPDATE SET val = excluded.val;
+    INSERT INTO t6 VALUES ('a', 'r', 'child-a-v2') ON CONFLICT(id) DO UPDATE SET val = excluded.val;
+    COMMIT;
+
+    SELECT * FROM mv6 ORDER BY id;
+}
+expect {
+    3
+    a|r|child-a-v2|/r/a
+    c|a|grandchild|/r/a/c
+    r|doc:d1|root-v2|/r
+}
+
+test ivm-recursive-multi-upsert-deep-tree {
+    CREATE TABLE t7 (id TEXT PRIMARY KEY, pid TEXT, val TEXT);
+    CREATE MATERIALIZED VIEW mv7 AS
+      WITH RECURSIVE tree AS (
+        SELECT id, pid, val FROM t7 WHERE pid LIKE 'doc:%'
+        UNION ALL
+        SELECT c.id, c.pid, c.val FROM t7 c JOIN tree p ON c.pid = p.id
+      ) SELECT * FROM tree;
+
+    INSERT INTO t7 VALUES ('r', 'doc:d1', 'root');
+    INSERT INTO t7 VALUES ('a', 'r', 'child-a');
+    INSERT INTO t7 VALUES ('b', 'r', 'child-b');
+    INSERT INTO t7 VALUES ('c', 'a', 'gc-c');
+    INSERT INTO t7 VALUES ('d', 'a', 'gc-d');
+    INSERT INTO t7 VALUES ('e', 'b', 'gc-e');
+
+    SELECT COUNT(*) FROM mv7;
+
+    BEGIN;
+    INSERT INTO t7 VALUES ('r', 'doc:d1', 'root-v2') ON CONFLICT(id) DO UPDATE SET val = excluded.val;
+    INSERT INTO t7 VALUES ('a', 'r', 'child-a-v2') ON CONFLICT(id) DO UPDATE SET val = excluded.val;
+    INSERT INTO t7 VALUES ('b', 'r', 'child-b-v2') ON CONFLICT(id) DO UPDATE SET val = excluded.val;
+    COMMIT;
+
+    SELECT COUNT(*) FROM mv7;
+}
+expect {
+    6
+    6
+}
+
 test ivm-recursive-union-distinct-update-ok {
     CREATE TABLE t5 (id TEXT PRIMARY KEY, pid TEXT, val TEXT);
     CREATE MATERIALIZED VIEW mv5 AS

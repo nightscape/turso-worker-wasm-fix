@@ -2889,7 +2889,11 @@ impl Pager {
         };
         let changed = wal.begin_read_tx()?;
         if changed {
-            // Someone else changed the database -> assume our page cache is invalid (this is default SQLite behavior, we can probably do better with more granular invalidation)
+            // Someone else changed the database -> assume our page cache is invalid
+            // (this is default SQLite behavior, we can probably do better with more
+            // granular invalidation).
+            // Reset internal state machines first to release any pinned pages.
+            self.reset_internal_states();
             self.clear_page_cache(false);
             // Invalidate cached schema cookie to force re-read on next access
             self.set_schema_cookie(None);
@@ -5194,11 +5198,22 @@ impl Pager {
                     }
                 }
                 AllocatePageState::SearchAvailableFreeListLeaf { trunk_page } => {
-                    turso_assert!(
-                        trunk_page.is_loaded(),
-                        "Freelist trunk page is not loaded",
-                        { "page_id": trunk_page.get().id }
-                    );
+                    if !trunk_page.is_loaded() {
+                        let page_id = trunk_page.get().id;
+                        let pin_count = trunk_page.get().pin_count.load(Ordering::Acquire);
+                        let flags = trunk_page.get().flags.load(Ordering::Acquire);
+                        let has_buffer = trunk_page.get().buffer.is_some();
+                        let arc_count = Arc::strong_count(trunk_page);
+                        let in_cache = {
+                            let cache = self.page_cache.read();
+                            let page_key = PageCacheKey::new(page_id);
+                            cache.contains_key(&page_key)
+                        };
+                        panic!(
+                            "Freelist trunk page is not loaded | page_id={} pin_count={} flags={:#b} has_buffer={} arc_count={} in_cache={}",
+                            page_id, pin_count, flags, has_buffer, arc_count, in_cache
+                        );
+                    }
                     let page_contents = trunk_page.get_contents();
                     let next_trunk_page_id =
                         page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR);
@@ -5417,6 +5432,10 @@ impl Pager {
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
+        // Reset internal state machines FIRST to release any pinned pages held by
+        // allocate_page, free_page, etc. This must happen before clear_page_cache
+        // so that pinned pages are unpinned and can be properly cleared.
+        self.reset_internal_states();
         if is_write {
             let clear_dirty = true;
             // The page cache only needs to be cleared if we are rolling back a write transaction.
@@ -5451,7 +5470,6 @@ impl Pager {
                 self.dirty_pages.write().clear();
             }
         }
-        self.reset_internal_states();
         // Invalidate cached schema cookie since rollback may have restored the database schema cookie
         self.set_schema_cookie(None);
         if schema_did_change {

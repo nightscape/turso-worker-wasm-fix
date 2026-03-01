@@ -643,6 +643,9 @@ impl StatementProfile {
         match kind {
             StatementKind::Select => self.select.weight,
             StatementKind::Insert => self.insert.weight,
+            // Upserts share 40% of insert weight (20% each)
+            StatementKind::InsertOrReplace => self.insert.weight / 5,
+            StatementKind::Upsert => self.insert.weight / 5,
             StatementKind::Update => self.update.weight,
             StatementKind::Delete => self.delete.weight,
             StatementKind::CreateTable => self.create_table.weight,

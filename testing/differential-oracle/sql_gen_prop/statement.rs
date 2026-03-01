@@ -14,7 +14,9 @@ use crate::drop_index::DropIndexStatement;
 use crate::drop_table::{DropTableStatement, drop_table_for_schema, drop_table_for_table};
 use crate::drop_trigger::{DropTriggerStatement, drop_trigger_for_schema};
 use crate::generator::SqlGeneratorKind;
-use crate::insert::{InsertStatement, insert_for_table};
+use crate::insert::{
+    InsertStatement, insert_for_table, insert_or_replace_for_table, upsert_for_table,
+};
 use crate::profile::StatementProfile;
 use crate::schema::{Schema, TableRef};
 use crate::select::{SelectStatement, select_for_table};
@@ -49,6 +51,8 @@ pub enum SqlStatement {
     // DML
     Select(SelectStatement),
     Insert(InsertStatement),
+    InsertOrReplace(InsertStatement),
+    Upsert(InsertStatement),
     Update(UpdateStatement),
     Delete(DeleteStatement),
 
@@ -92,6 +96,8 @@ impl fmt::Display for SqlStatement {
         match self {
             SqlStatement::Select(s) => write!(f, "{s}"),
             SqlStatement::Insert(s) => write!(f, "{s}"),
+            SqlStatement::InsertOrReplace(s) => write!(f, "{s}"),
+            SqlStatement::Upsert(s) => write!(f, "{s}"),
             SqlStatement::Update(s) => write!(f, "{s}"),
             SqlStatement::Delete(s) => write!(f, "{s}"),
             SqlStatement::CreateTable(s) => write!(f, "{s}"),
@@ -157,6 +163,8 @@ impl StatementKind {
             self,
             StatementKind::Select
                 | StatementKind::Insert
+                | StatementKind::InsertOrReplace
+                | StatementKind::Upsert
                 | StatementKind::Update
                 | StatementKind::Delete
         )
@@ -187,6 +195,11 @@ impl SqlGeneratorKind for StatementKind {
             | StatementKind::Insert
             | StatementKind::Update
             | StatementKind::Delete => !schema.tables.is_empty(),
+            // Upserts require tables with primary keys
+            StatementKind::InsertOrReplace | StatementKind::Upsert => schema
+                .tables
+                .iter()
+                .any(|t| t.columns.iter().any(|c| c.primary_key)),
 
             // DDL - Table operations
             StatementKind::CreateTable => true,
@@ -226,6 +239,8 @@ impl SqlGeneratorKind for StatementKind {
             // DML requires tables
             StatementKind::Select
             | StatementKind::Insert
+            | StatementKind::InsertOrReplace
+            | StatementKind::Upsert
             | StatementKind::Update
             | StatementKind::Delete => true,
 
@@ -285,6 +300,32 @@ impl SqlGeneratorKind for StatementKind {
                     .prop_map(SqlStatement::Insert)
                     .boxed()
             }),
+            StatementKind::InsertOrReplace => {
+                let pk_tables: Vec<TableRef> = tables
+                    .iter()
+                    .filter(|t| t.columns.iter().any(|c| c.primary_key))
+                    .cloned()
+                    .collect();
+                let pk_tables = std::rc::Rc::new(pk_tables);
+                table_dml(pk_tables, schema, profile, |t, s, p| {
+                    insert_or_replace_for_table(t, s, p)
+                        .prop_map(SqlStatement::InsertOrReplace)
+                        .boxed()
+                })
+            }
+            StatementKind::Upsert => {
+                let pk_tables: Vec<TableRef> = tables
+                    .iter()
+                    .filter(|t| t.columns.iter().any(|c| c.primary_key))
+                    .cloned()
+                    .collect();
+                let pk_tables = std::rc::Rc::new(pk_tables);
+                table_dml(pk_tables, schema, profile, |t, s, p| {
+                    upsert_for_table(t, s, p)
+                        .prop_map(SqlStatement::Upsert)
+                        .boxed()
+                })
+            }
             StatementKind::Update => table_dml(tables, schema, profile, |t, s, p| {
                 update_for_table(t, s, p)
                     .prop_map(SqlStatement::Update)
@@ -400,13 +441,34 @@ where
 /// Includes SELECT, INSERT, UPDATE, DELETE with expression support.
 pub fn dml_for_table(table: &TableRef, schema: &Schema) -> BoxedStrategy<SqlStatement> {
     let profile = StatementProfile::default();
-    prop_oneof![
-        select_for_table(table, schema, &profile).prop_map(SqlStatement::Select),
-        insert_for_table(table, schema, &profile).prop_map(SqlStatement::Insert),
-        update_for_table(table, schema, &profile).prop_map(SqlStatement::Update),
-        delete_for_table(table, schema, &profile).prop_map(SqlStatement::Delete),
-    ]
-    .boxed()
+    let has_pk = table.columns.iter().any(|c| c.primary_key);
+    let mut strategies: Vec<BoxedStrategy<SqlStatement>> = vec![
+        select_for_table(table, schema, &profile)
+            .prop_map(SqlStatement::Select)
+            .boxed(),
+        insert_for_table(table, schema, &profile)
+            .prop_map(SqlStatement::Insert)
+            .boxed(),
+        update_for_table(table, schema, &profile)
+            .prop_map(SqlStatement::Update)
+            .boxed(),
+        delete_for_table(table, schema, &profile)
+            .prop_map(SqlStatement::Delete)
+            .boxed(),
+    ];
+    if has_pk {
+        strategies.push(
+            insert_or_replace_for_table(table, schema, &profile)
+                .prop_map(SqlStatement::InsertOrReplace)
+                .boxed(),
+        );
+        strategies.push(
+            upsert_for_table(table, schema, &profile)
+                .prop_map(SqlStatement::Upsert)
+                .boxed(),
+        );
+    }
+    proptest::strategy::Union::new(strategies).boxed()
 }
 
 /// Generate any SQL statement for a table, using schema context for safe DDL generation.

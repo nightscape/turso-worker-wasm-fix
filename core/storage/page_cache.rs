@@ -695,27 +695,55 @@ impl PageCache {
     }
 
     pub fn clear(&mut self, clear_dirty: bool) -> Result<(), CacheError> {
-        // Check all pages are clean
+        // Check non-pinned pages for dirty status
         for &entry_ptr in self.map.values() {
             let entry = unsafe { &*entry_ptr };
-            if entry.page.is_dirty() && !clear_dirty {
+            if entry.page.is_dirty() && !clear_dirty && !entry.page.is_pinned() {
                 return Err(CacheError::Dirty {
                     pgno: entry.page.get().id,
                 });
             }
         }
 
-        // Clean all pages
-        for &entry_ptr in self.map.values() {
-            let entry = unsafe { &*entry_ptr };
-            entry.page.clear_loaded();
-            let _ = entry.page.get().buffer.take();
-        }
+        // Skip pinned pages — they are actively in use by pager state machines
+        // (e.g. allocate_page freelist traversal). Clearing their buffer would
+        // cause "page is not loaded" panics when the state machine resumes.
+        let has_pinned = self.map.values().any(|&p| unsafe { &*p }.page.is_pinned());
 
-        self.map.clear();
-        self.queue.clear();
-        self.clock_hand = std::ptr::null_mut();
-        self.evictable_count = 0;
+        if !has_pinned {
+            // Fast path: no pinned pages, clear everything
+            for &entry_ptr in self.map.values() {
+                let entry = unsafe { &*entry_ptr };
+                entry.page.clear_loaded();
+                let _ = entry.page.get().buffer.take();
+            }
+            self.map.clear();
+            self.queue.clear();
+            self.clock_hand = std::ptr::null_mut();
+            self.evictable_count = 0;
+        } else {
+            // Slow path: clear only unpinned pages, keep pinned pages intact.
+            // First clear dirty flags on unpinned pages so _delete won't reject them.
+            let unpinned_keys: Vec<PageCacheKey> = self
+                .map
+                .iter()
+                .filter(|(_, &p)| !unsafe { &*p }.page.is_pinned())
+                .map(|(&k, _)| k)
+                .collect();
+
+            for &key in &unpinned_keys {
+                if let Some(&entry_ptr) = self.map.get(&key) {
+                    let entry = unsafe { &*entry_ptr };
+                    entry.page.clear_dirty();
+                    entry.page.clear_loaded();
+                    let _ = entry.page.get().buffer.take();
+                }
+            }
+            // Now remove from map and queue via _delete (dirty/loaded already cleared)
+            for key in unpinned_keys {
+                let _ = self._delete(key, false);
+            }
+        }
         Ok(())
     }
 

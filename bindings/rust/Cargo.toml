@@ -62,3 +62,4 @@ rand.workspace = true
 anyhow.workspace = true
 reqwest = { version = "0.13.2", features = ["json"] }
 serde_json.workspace = true
+tracing-subscriber.workspace = true

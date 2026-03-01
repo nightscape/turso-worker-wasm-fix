@@ -17,7 +17,7 @@ use crate::incremental::dbsp::{Delta, DeltaPair, Hash128, HashableRow};
 use crate::incremental::operator::{ComputationTracker, DbspStateCursors, EvalState};
 use crate::sync::Mutex;
 use crate::types::IOResult;
-use crate::Result;
+use crate::{Result, Value};
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Display};
 use std::sync::Arc;
@@ -134,6 +134,43 @@ impl RecursiveOperator {
         }
     }
 
+    /// Restore operator state from existing btree data.
+    /// Called when a matview is loaded from disk so that incremental updates
+    /// correctly match delete deltas to existing rowids.
+    pub fn restore_state_from_btree_data(&mut self, rows: &[(i64, Vec<Value>)]) {
+        if rows.is_empty() {
+            return;
+        }
+
+        let mut max_rowid: i64 = 0;
+        for &(rowid, ref values) in rows {
+            if rowid > max_rowid {
+                max_rowid = rowid;
+            }
+            let value_hash = Hash128::hash_values(values).as_u64();
+
+            if self.config.union_all {
+                self.union_all_rowids
+                    .entry(value_hash)
+                    .or_default()
+                    .push(rowid);
+            } else {
+                self.seen_rows.entry(value_hash).or_insert(rowid);
+                *self.seen_counts.entry(value_hash).or_insert(0) += 1;
+            }
+        }
+        self.next_rowid = max_rowid + 1;
+    }
+
+    pub fn needs_state_restore(&self) -> bool {
+        // If next_rowid is 1 and state is Init, the operator hasn't been used yet
+        // and may need restoration from btree data if the view was loaded from disk
+        self.next_rowid == 1
+            && matches!(self.state, RecursiveState::Init)
+            && self.union_all_rowids.is_empty()
+            && self.seen_rows.is_empty()
+    }
+
     /// Reset state for a new transaction/computation.
     /// Clears all accumulated state while preserving configuration.
     #[allow(dead_code)]
@@ -246,39 +283,63 @@ impl RecursiveOperator {
             // that delete deltas reference the SAME rowid as the original insert.
             // Without this, incremental updates (UPDATE/DELETE) would create new btree
             // entries with negative weights instead of canceling existing ones.
-            let mut output = Delta::new();
+            //
+            // CONSOLIDATION: When multiple rows in a parent/child relationship are
+            // updated in the same transaction, the incremental join produces duplicate
+            // deltas for the same logical value (e.g., both the parent and child update
+            // cascade through intermediate recursive path nodes). We must consolidate
+            // by value BEFORE assigning rowids — otherwise the duplicate deletes get
+            // fresh rowids that don't match any btree entry, creating negative weights.
+            let mut by_value: HashMap<u64, (Vec<Value>, isize)> = HashMap::new();
             for (row, weight) in delta.changes {
                 let value_hash = Hash128::hash_values(&row.values).as_u64();
-                let rowid = if weight < 0 {
-                    // Pop a previously-assigned rowid so the delete targets the correct btree entry
-                    if let Some(rowids) = self.union_all_rowids.get_mut(&value_hash) {
-                        if let Some(rowid) = rowids.pop() {
-                            if rowids.is_empty() {
-                                self.union_all_rowids.remove(&value_hash);
+                by_value
+                    .entry(value_hash)
+                    .and_modify(|(_, w)| *w += weight)
+                    .or_insert((row.values, weight));
+            }
+
+            let mut output = Delta::new();
+            for (value_hash, (values, net_weight)) in by_value {
+                if net_weight == 0 {
+                    continue;
+                }
+                if net_weight > 0 {
+                    for _ in 0..net_weight {
+                        let rowid = self.next_rowid;
+                        self.next_rowid += 1;
+                        self.union_all_rowids
+                            .entry(value_hash)
+                            .or_default()
+                            .push(rowid);
+                        output
+                            .changes
+                            .push((HashableRow::new(rowid, values.clone()), 1));
+                    }
+                } else {
+                    for _ in 0..(-net_weight) {
+                        let rowid = if let Some(rowids) = self.union_all_rowids.get_mut(&value_hash)
+                        {
+                            if let Some(rowid) = rowids.pop() {
+                                if rowids.is_empty() {
+                                    self.union_all_rowids.remove(&value_hash);
+                                }
+                                rowid
+                            } else {
+                                let rowid = self.next_rowid;
+                                self.next_rowid += 1;
+                                rowid
                             }
-                            rowid
                         } else {
                             let rowid = self.next_rowid;
                             self.next_rowid += 1;
                             rowid
-                        }
-                    } else {
-                        let rowid = self.next_rowid;
-                        self.next_rowid += 1;
-                        rowid
+                        };
+                        output
+                            .changes
+                            .push((HashableRow::new(rowid, values.clone()), -1));
                     }
-                } else {
-                    let rowid = self.next_rowid;
-                    self.next_rowid += 1;
-                    self.union_all_rowids
-                        .entry(value_hash)
-                        .or_default()
-                        .push(rowid);
-                    rowid
-                };
-                output
-                    .changes
-                    .push((HashableRow::new(rowid, row.values), weight));
+                }
             }
             return Ok(output);
         }

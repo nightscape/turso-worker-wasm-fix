@@ -26,6 +26,7 @@ use crate::translate::logical::{
 use crate::types::{IOResult, ImmutableRecord, SeekKey, SeekOp, SeekResult, Value};
 use crate::Pager;
 
+use crate::util::IOExt;
 use crate::{return_and_restore_if_io, return_if_io, LimboError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -625,6 +626,7 @@ impl DbspCircuit {
         execute_state: &mut ExecuteState,
     ) -> Result<IOResult<Delta>> {
         if let Some(root_id) = self.root {
+            self.restore_recursive_operators_if_needed(&pager)?;
             // Create temporary cursors for execute (non-commit) operations
             let mut cursors = self.new_state_cursors(pager.clone())?;
             self.execute_node(root_id, pager, execute_state, false, &mut cursors)
@@ -633,6 +635,103 @@ impl DbspCircuit {
                 "Circuit has no root node".to_string(),
             ))
         }
+    }
+
+    /// Restore RecursiveOperator state from the matview btree when the view
+    /// was loaded from disk. Without this, incremental updates after DB reopen
+    /// assign fresh rowids that collide with existing btree entries.
+    fn restore_recursive_operators_if_needed(&mut self, pager: &Arc<Pager>) -> Result<()> {
+        if self.main_data_root == 0 {
+            return Ok(());
+        }
+
+        let needs_restore: Vec<i64> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                if let DbspOperator::Recursive { .. } = &node.operator {
+                    let op = node
+                        .executable
+                        .as_any()
+                        .downcast_ref::<RecursiveOperator>()?;
+                    if op.needs_state_restore() {
+                        return Some(id);
+                    }
+                }
+                None
+            })
+            .collect();
+
+        if needs_restore.is_empty() {
+            return Ok(());
+        }
+
+        let num_columns = self.output_schema.columns.len() + 1;
+        let rows = Self::read_btree_rows(pager, self.main_data_root, num_columns)?;
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        for node_id in needs_restore {
+            if let Some(node) = self.nodes.get_mut(&node_id) {
+                if let Some(op) = node
+                    .executable
+                    .as_any_mut()
+                    .downcast_mut::<RecursiveOperator>()
+                {
+                    op.restore_state_from_btree_data(&rows);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Read all (rowid, values) pairs from a btree.
+    fn read_btree_rows(
+        pager: &Arc<Pager>,
+        root_page: i64,
+        num_columns: usize,
+    ) -> Result<Vec<(i64, Vec<Value>)>> {
+        let mut rows = Vec::new();
+        let mut btree_cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+
+        pager.io.block(|| btree_cursor.rewind())?;
+
+        loop {
+            if btree_cursor.is_empty() {
+                break;
+            }
+
+            let rowid = pager
+                .io
+                .block(|| btree_cursor.rowid())?
+                .expect("cursor not empty");
+
+            let record = loop {
+                match btree_cursor.record()? {
+                    IOResult::Done(r) => break r,
+                    IOResult::IO(io) => io.wait(&*pager.io)?,
+                }
+            }
+            .expect("cursor not empty")
+            .to_owned();
+
+            // Last column is the weight, skip it
+            let num_data_columns = record.column_count() - 1;
+            let mut values = Vec::with_capacity(num_data_columns);
+            let mut values_iter = record.iter()?;
+            for _ in 0..num_data_columns {
+                let value = values_iter.next().expect("checked bounds")?;
+                values.push(value.to_owned());
+            }
+
+            rows.push((rowid, values));
+            pager.io.block(|| btree_cursor.next())?;
+        }
+
+        Ok(rows)
     }
 
     /// Commit deltas to the circuit, updating internal operator state and persisting to btree.
@@ -650,6 +749,8 @@ impl DbspCircuit {
         if self.root.is_none() {
             return Ok(IOResult::Done(Delta::new()));
         }
+
+        self.restore_recursive_operators_if_needed(&pager)?;
 
         // Get btree root pages
         let main_data_root = self.main_data_root;
