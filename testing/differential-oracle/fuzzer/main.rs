@@ -251,7 +251,7 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);
 
-    let fuzzer = Fuzzer::new(config)?;
+    let mut fuzzer = Fuzzer::new(config)?;
     let stats = fuzzer.run()?;
 
     if args.keep_files {

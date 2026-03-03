@@ -89,6 +89,9 @@ pub enum SqlStatement {
     Vacuum(VacuumStatement),
     Analyze(AnalyzeStatement),
     Reindex(ReindexStatement),
+
+    // Simulator control
+    ReopenDatabase,
 }
 
 impl fmt::Display for SqlStatement {
@@ -120,6 +123,7 @@ impl fmt::Display for SqlStatement {
             SqlStatement::Vacuum(s) => write!(f, "{s}"),
             SqlStatement::Analyze(s) => write!(f, "{s}"),
             SqlStatement::Reindex(s) => write!(f, "{s}"),
+            SqlStatement::ReopenDatabase => write!(f, "-- REOPEN DATABASE"),
         }
     }
 }
@@ -231,6 +235,9 @@ impl SqlGeneratorKind for StatementKind {
 
             // Utility - always available
             StatementKind::Vacuum | StatementKind::Analyze | StatementKind::Reindex => true,
+
+            // Simulator control - always available
+            StatementKind::ReopenDatabase => true,
         }
     }
 
@@ -274,6 +281,9 @@ impl SqlGeneratorKind for StatementKind {
 
             // Utility - always available
             StatementKind::Vacuum | StatementKind::Analyze | StatementKind::Reindex => false,
+
+            // Simulator control
+            StatementKind::ReopenDatabase => true,
         }
     }
 
@@ -416,6 +426,8 @@ impl SqlGeneratorKind for StatementKind {
             StatementKind::Reindex => reindex_for_schema(schema)
                 .prop_map(SqlStatement::Reindex)
                 .boxed(),
+
+            StatementKind::ReopenDatabase => Just(SqlStatement::ReopenDatabase).boxed(),
         }
     }
 }

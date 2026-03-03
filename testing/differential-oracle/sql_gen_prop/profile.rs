@@ -203,6 +203,9 @@ pub struct StatementProfile {
     pub analyze_weight: u32,
     pub reindex_weight: u32,
 
+    // Simulator control weights
+    pub reopen_database_weight: u32,
+
     // Global generation profile
     /// Global profile for value, expression, function, and condition generation.
     pub generation: GenerationProfile,
@@ -243,6 +246,9 @@ impl Default for StatementProfile {
             analyze_weight: 0,
             reindex_weight: 0,
 
+            // Simulator control - disabled by default
+            reopen_database_weight: 0,
+
             // Global generation profile
             generation: GenerationProfile::default(),
         }
@@ -277,6 +283,7 @@ impl StatementProfile {
             vacuum_weight: 0,
             analyze_weight: 0,
             reindex_weight: 0,
+            reopen_database_weight: 0,
             generation: self.generation,
         }
     }
@@ -668,6 +675,7 @@ impl StatementProfile {
             StatementKind::Vacuum => self.vacuum_weight,
             StatementKind::Analyze => self.analyze_weight,
             StatementKind::Reindex => self.reindex_weight,
+            StatementKind::ReopenDatabase => self.reopen_database_weight,
         }
     }
 

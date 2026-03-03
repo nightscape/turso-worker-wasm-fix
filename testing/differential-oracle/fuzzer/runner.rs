@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::panic::RefUnwindSafe;
+use std::panic::{AssertUnwindSafe, RefUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -175,7 +175,6 @@ pub struct Fuzzer {
     rng: RefCell<ChaCha8Rng>,
     turso_conn: Arc<turso_core::Connection>,
     sqlite_conn: rusqlite::Connection,
-    #[expect(dead_code)]
     turso_db: Arc<Database>,
     /// In-memory IO for the Turso database.
     io: Arc<MemorySimIO>,
@@ -278,7 +277,7 @@ impl Fuzzer {
     }
 
     /// Run the simulation.
-    pub fn run(&self) -> Result<SimStats> {
+    pub fn run(&mut self) -> Result<SimStats> {
         let mut stats = SimStats::default();
         let mut executed_sql = Vec::new();
         let mut coverage = None;
@@ -326,7 +325,7 @@ impl Fuzzer {
     }
 
     fn run_inner(
-        &self,
+        &mut self,
         stats: &mut SimStats,
         executed_sql: &mut Vec<String>,
         coverage_out: &mut Option<sql_gen::Coverage>,
@@ -359,6 +358,16 @@ impl Fuzzer {
 
         for i in 0..self.config.num_statements {
             let stmt = generator.generate_with_matviews(&schema, &matview_info)?;
+
+            if stmt.is_reopen {
+                executed_sql.push("-- REOPEN DATABASE".to_string());
+                tracing::info!("Reopening Turso database at statement {i}");
+                self.reopen_turso()?;
+                schema = self.introspect_and_verify_schemas(&matview_info)?;
+                self.verify_all_tables_match(&schema, &matview_info, stats, executed_sql)?;
+                stats.statements_executed += 1;
+                continue;
+            }
 
             if self.config.verbose {
                 let stmt_type = if stmt.is_ddl { "DDL" } else { "DML" };
@@ -476,9 +485,11 @@ impl Fuzzer {
                 *ctx.lock() = Some(format!("{info}\n{bt}"));
             }));
 
-            let oracle_result = std::panic::catch_unwind(|| {
-                check_differential(&self.turso_conn, &self.sqlite_conn, &schema, &stmt)
-            });
+            let turso_conn = Arc::clone(&self.turso_conn);
+            let sqlite_conn = &self.sqlite_conn;
+            let oracle_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                check_differential(&turso_conn, sqlite_conn, &schema, &stmt)
+            }));
 
             std::panic::set_hook(prev_hook);
 
@@ -734,6 +745,96 @@ impl Fuzzer {
         }
 
         Ok(turso_schema)
+    }
+
+    /// Close and reopen the Turso database, preserving the same IO layer.
+    fn reopen_turso(&mut self) -> Result<()> {
+        let mut opts = turso_core::DatabaseOpts::new().with_attach(true);
+        if self.config.matview {
+            opts = opts.with_views(true);
+        }
+
+        let turso_db = Database::open_file_with_flags(
+            self.io.clone(),
+            self.out_dir.join("test.db").to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            opts,
+            None,
+        )
+        .context("Failed to reopen Turso database")?;
+
+        let turso_conn = turso_db.connect().context("Failed to reconnect to Turso")?;
+
+        turso_conn
+            .execute("ATTACH ':memory:' AS aux")
+            .context("Failed to re-ATTACH on Turso after reopen")?;
+
+        if self.config.mvcc {
+            turso_conn
+                .execute("PRAGMA journal_mode = 'experimental_mvcc'")
+                .context("Failed to re-enable MVCC after reopen")?;
+        }
+
+        self.turso_db = turso_db;
+        self.turso_conn = turso_conn;
+
+        tracing::info!("Turso database reopened successfully");
+        Ok(())
+    }
+
+    /// Verify that all tables and matviews have matching data between Turso and SQLite.
+    fn verify_all_tables_match(
+        &self,
+        schema: &sql_gen::Schema,
+        matview_info: &HashMap<String, Vec<sql_gen_prop::ColumnDef>>,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+    ) -> Result<()> {
+        for table in &schema.tables {
+            let name = &table.name;
+            if matview_info.contains_key(name) {
+                continue;
+            }
+            let sql = format!("SELECT * FROM \"{name}\" ORDER BY rowid");
+            let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &sql);
+            let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, &sql);
+            if turso_result != sqlite_result {
+                stats.oracle_failures += 1;
+                executed_sql.push(format!(
+                    "-- REOPEN VERIFY FAILED: table '{name}' data mismatch"
+                ));
+                bail!(
+                    "Data mismatch after reopen in table '{name}':\n  Turso:  {turso_result:?}\n  SQLite: {sqlite_result:?}"
+                );
+            }
+        }
+
+        for name in matview_info.keys() {
+            let sql = format!("SELECT * FROM \"{name}\" ORDER BY rowid");
+            let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &sql);
+            let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, &sql);
+            // Views may error if their base table was dropped — skip those
+            if matches!(sqlite_result, QueryResult::Error(_))
+                || matches!(turso_result, QueryResult::Error(_))
+            {
+                tracing::debug!(
+                    "Skipping matview '{name}' verification: query failed on one or both DBs"
+                );
+                continue;
+            }
+            if turso_result != sqlite_result {
+                stats.oracle_failures += 1;
+                executed_sql.push(format!(
+                    "-- REOPEN VERIFY FAILED: matview '{name}' data mismatch"
+                ));
+                bail!(
+                    "Data mismatch after reopen in matview '{name}':\n  Turso:  {turso_result:?}\n  SQLite: {sqlite_result:?}"
+                );
+            }
+        }
+
+        tracing::info!("Post-reopen verification passed: all tables/matviews match");
+        Ok(())
     }
 }
 

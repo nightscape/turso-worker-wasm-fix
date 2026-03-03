@@ -25,6 +25,8 @@ pub struct GeneratedStatement {
     pub sqlite_sql: Option<String>,
     /// For matview CREATE: the output columns of the view's SELECT.
     pub matview_output_columns: Option<Vec<sql_gen_prop::ColumnDef>>,
+    /// True for ReopenDatabase — runner should close and reopen the Turso DB.
+    pub is_reopen: bool,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -133,6 +135,7 @@ impl SqlGenerator for SqlGenBackend {
             is_matview_ddl: false,
             sqlite_sql: None,
             matview_output_columns: None,
+            is_reopen: false,
         })
     }
 
@@ -166,6 +169,7 @@ impl PropTestBackend {
         if matview {
             profile.create_materialized_view_weight = 3;
             profile.drop_materialized_view_weight = 1;
+            profile.reopen_database_weight = 2;
         }
 
         Self {
@@ -187,8 +191,22 @@ impl SqlGenerator for PropTestBackend {
             .new_tree(&mut self.test_runner)
             .map_err(|e| anyhow::anyhow!("Failed to generate statement: {e}"))?;
         let stmt = value_tree.current();
-        let sql = stmt.to_string();
         let kind = sql_gen_prop::StatementKind::from(&stmt);
+
+        if matches!(kind, sql_gen_prop::StatementKind::ReopenDatabase) {
+            return Ok(GeneratedStatement {
+                sql: "-- REOPEN DATABASE".to_string(),
+                is_ddl: false,
+                has_unordered_limit: false,
+                unordered_limit_reason: None,
+                is_matview_ddl: false,
+                sqlite_sql: None,
+                matview_output_columns: None,
+                is_reopen: true,
+            });
+        }
+
+        let sql = stmt.to_string();
         let is_ddl = kind.is_ddl();
         let mutates_data = matches!(
             kind,
@@ -229,6 +247,7 @@ impl SqlGenerator for PropTestBackend {
             is_matview_ddl,
             sqlite_sql,
             matview_output_columns,
+            is_reopen: false,
         })
     }
 }

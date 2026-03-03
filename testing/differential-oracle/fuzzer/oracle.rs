@@ -72,6 +72,17 @@ pub enum QueryResult {
     Error(String),
 }
 
+impl PartialEq for QueryResult {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (QueryResult::Rows(a), QueryResult::Rows(b)) => a == b,
+            (QueryResult::Ok, QueryResult::Ok) => true,
+            (QueryResult::Error(a), QueryResult::Error(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl QueryResult {
     pub fn is_error(&self) -> bool {
         matches!(self, QueryResult::Error(_))
@@ -442,6 +453,7 @@ mod tests {
             is_matview_ddl: false,
             sqlite_sql: None,
             matview_output_columns: None,
+            is_reopen: false,
         };
         let turso = QueryResult::Rows(vec![Row(vec![SqlValue::Integer(1)])]);
         let sqlite = QueryResult::Rows(vec![Row(vec![SqlValue::Integer(2)])]);
