@@ -84,9 +84,13 @@ impl WriteRowView {
                 WriteRowView::GetRecord => {
                     let res = return_if_io!(cursor.seek(key.clone(), SeekOp::GE { eq_only: true }));
                     if !matches!(res, SeekResult::Found) {
-                        *self = WriteRowView::Insert {
-                            final_weight: weight,
-                        };
+                        if weight <= 0 {
+                            *self = WriteRowView::Done;
+                        } else {
+                            *self = WriteRowView::Insert {
+                                final_weight: weight,
+                            };
+                        }
                     } else {
                         let existing_record = return_if_io!(cursor.record());
                         let r = existing_record.ok_or_else(|| {
@@ -787,6 +791,14 @@ impl DbspCircuit {
                         state,
                         self.run_circuit(execute_state, &pager, state_cursors, true,)
                     );
+
+                    // Consolidate the delta before writing to the BTree.
+                    // The DBSP three-way join (δL⋈δR + δL⋈R_prev + L_prev⋈δR)
+                    // can produce multiple entries for the same rowid from
+                    // different join phases. Summing their weights eliminates
+                    // redundant insert/retract pairs (net weight = 0).
+                    let mut delta = delta;
+                    delta.consolidate();
 
                     // Create view cursor when entering UpdateView state
                     let view_cursor = Box::new(BTreeCursor::new_table(

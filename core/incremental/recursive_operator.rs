@@ -365,7 +365,6 @@ impl RecursiveOperator {
                 self.seen_rows.insert(value_hash, rowid);
                 rowid
             };
-
             let final_row = HashableRow::new(assigned_rowid, row.values);
             output.changes.push((final_row, weight));
         }

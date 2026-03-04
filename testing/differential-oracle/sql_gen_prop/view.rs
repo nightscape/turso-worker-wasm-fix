@@ -102,6 +102,9 @@ enum ViewSelectKind {
     QualifiedStarJoin,
     /// SELECT c0, c1 FROM t1 UNION ALL SELECT c0, c1 FROM t2
     UnionAll,
+    /// SELECT t1.c0, t2.c0 FROM t1 JOIN t2 ON ... UNION ALL SELECT t1.c0, t2.c1 FROM t1 JOIN t2 ON ...
+    /// Both arms JOIN the same two tables but on different columns
+    UnionAllJoin,
     /// WITH RECURSIVE tree(...) AS (base UNION ALL recursive) SELECT * FROM tree
     RecursiveCte,
     /// WITH RECURSIVE gen(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM gen WHERE n < N) SELECT n FROM gen
@@ -171,6 +174,7 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                 kinds.push(Just(ViewSelectKind::Join));
                 kinds.push(Just(ViewSelectKind::QualifiedStarJoin));
                 kinds.push(Just(ViewSelectKind::UnionAll));
+                kinds.push(Just(ViewSelectKind::UnionAllJoin));
             }
             if has_int_pair {
                 kinds.push(Just(ViewSelectKind::RecursiveCte));
@@ -365,6 +369,46 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                                 output_columns,
                             ))
                         })
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::UnionAllJoin => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table;
+                    proptest::sample::select(all)
+                        .prop_filter_map(
+                            "need different table with 2+ cols for union all join",
+                            move |t2| {
+                                if t2.name == t1.name || t2.columns.len() < 2 {
+                                    return None;
+                                }
+                                let t1_name = t1.qualified_name();
+                                let t2_name = t2.qualified_name();
+                                let t1_col0 = &t1.columns[0].name;
+                                let t2_col0 = &t2.columns[0].name;
+                                let t2_col1 = &t2.columns[1].name;
+
+                                let select_sql = format!(
+                                    "SELECT {t1_name}.{t1_col0} AS c0, {t2_name}.{t2_col0} AS c1 \
+                                     FROM {t1_name} JOIN {t2_name} ON {t1_name}.{t1_col0} = {t2_name}.{t2_col0} \
+                                     UNION ALL \
+                                     SELECT {t1_name}.{t1_col0} AS c0, {t2_name}.{t2_col1} AS c1 \
+                                     FROM {t1_name} JOIN {t2_name} ON {t1_name}.{t1_col0} = {t2_name}.{t2_col1}"
+                                );
+                                let output_columns = vec![
+                                    ColumnDef::new("c0", t1.columns[0].data_type.clone()),
+                                    ColumnDef::new("c1", DataType::Text),
+                                ];
+                                Some((select_sql, output_columns))
+                            },
+                        )
                         .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
                             materialized,
                             if_not_exists,

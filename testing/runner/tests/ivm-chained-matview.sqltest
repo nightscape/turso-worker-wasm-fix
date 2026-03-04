@@ -230,3 +230,99 @@ test ivm-chained-matview-cdc-update {
 expect {
     200|item-b
 }
+
+test ivm-chained-union-all-cdc-cascade {
+    CREATE TABLE block6 (id TEXT PRIMARY KEY, parent_id TEXT, content TEXT);
+    CREATE TABLE nav_history6 (id INTEGER PRIMARY KEY, region TEXT NOT NULL, block_id TEXT);
+    CREATE TABLE nav_cursor6 (region TEXT PRIMARY KEY, history_id INTEGER);
+
+    CREATE MATERIALIZED VIEW current_focus6 AS
+    SELECT nc.region, nh.block_id
+    FROM nav_cursor6 nc
+    JOIN nav_history6 nh ON nc.history_id = nh.id;
+
+    CREATE MATERIALIZED VIEW focus_roots6 AS
+    SELECT cf.region, cf.block_id, b.id AS root_id
+    FROM current_focus6 AS cf
+    JOIN block6 AS b ON b.parent_id = cf.block_id
+    UNION ALL
+    SELECT cf.region, cf.block_id, b.id AS root_id
+    FROM current_focus6 AS cf
+    JOIN block6 AS b ON b.id = cf.block_id;
+
+    INSERT INTO nav_history6 VALUES (1, 'main', 'doc:init');
+    INSERT INTO nav_cursor6 VALUES ('main', 1);
+    INSERT INTO block6 VALUES ('doc:init', NULL, 'Init');
+    INSERT INTO block6 VALUES ('ic1', 'doc:init', 'c1');
+
+    INSERT INTO block6 VALUES ('doc:target', NULL, 'Target');
+    INSERT INTO block6 VALUES ('tc1', 'doc:target', 'c1');
+    INSERT INTO block6 VALUES ('tc2', 'doc:target', 'c2');
+    INSERT INTO block6 VALUES ('tc3', 'doc:target', 'c3');
+    INSERT INTO block6 VALUES ('tc4', 'doc:target', 'c4');
+    INSERT INTO block6 VALUES ('tc5', 'doc:target', 'c5');
+    INSERT INTO block6 VALUES ('tc6', 'doc:target', 'c6');
+    INSERT INTO block6 VALUES ('tc7', 'doc:target', 'c7');
+    INSERT INTO block6 VALUES ('tc8', 'doc:target', 'c8');
+
+    INSERT INTO nav_history6 VALUES (2, 'main', 'doc:target');
+    UPDATE nav_cursor6 SET history_id = 2 WHERE region = 'main';
+
+    SELECT root_id FROM focus_roots6 WHERE region = 'main' ORDER BY root_id;
+}
+expect {
+    doc:target
+    tc1
+    tc2
+    tc3
+    tc4
+    tc5
+    tc6
+    tc7
+    tc8
+}
+
+test ivm-chained-union-all-cdc-multiple-navigations {
+    CREATE TABLE block7 (id TEXT PRIMARY KEY, parent_id TEXT);
+    CREATE TABLE nav_history7 (id INTEGER PRIMARY KEY, region TEXT NOT NULL, block_id TEXT);
+    CREATE TABLE nav_cursor7 (region TEXT PRIMARY KEY, history_id INTEGER);
+
+    CREATE MATERIALIZED VIEW current_focus7 AS
+    SELECT nc.region, nh.block_id
+    FROM nav_cursor7 nc
+    JOIN nav_history7 nh ON nc.history_id = nh.id;
+
+    CREATE MATERIALIZED VIEW focus_roots7 AS
+    SELECT cf.region, cf.block_id, b.id AS root_id
+    FROM current_focus7 AS cf
+    JOIN block7 AS b ON b.parent_id = cf.block_id
+    UNION ALL
+    SELECT cf.region, cf.block_id, b.id AS root_id
+    FROM current_focus7 AS cf
+    JOIN block7 AS b ON b.id = cf.block_id;
+
+    INSERT INTO block7 VALUES ('d1', NULL), ('d1c1', 'd1'), ('d1c2', 'd1');
+    INSERT INTO block7 VALUES ('d2', NULL), ('d2c1', 'd2'), ('d2c2', 'd2'), ('d2c3', 'd2');
+
+    INSERT INTO nav_history7 VALUES (1, 'main', 'd1');
+    INSERT INTO nav_cursor7 VALUES ('main', 1);
+
+    SELECT COUNT(*) FROM focus_roots7;
+
+    INSERT INTO nav_history7 VALUES (2, 'main', 'd2');
+    UPDATE nav_cursor7 SET history_id = 2 WHERE region = 'main';
+
+    SELECT COUNT(*) FROM focus_roots7;
+
+    INSERT INTO nav_history7 VALUES (3, 'main', 'd1');
+    UPDATE nav_cursor7 SET history_id = 3 WHERE region = 'main';
+
+    SELECT root_id FROM focus_roots7 ORDER BY root_id;
+}
+expect {
+    3
+    4
+    d1
+    d1c1
+    d1c2
+}

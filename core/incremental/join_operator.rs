@@ -181,13 +181,11 @@ impl JoinEvalState {
         // Combine the rows
         let mut combined_values = left_row.values.clone();
         combined_values.extend(right_row.values.clone());
+        let combined_weight = left_weight * right_weight;
         // Use hash of combined values as synthetic rowid
         let temp_row = HashableRow::new(0, combined_values.clone());
         let joined_rowid = temp_row.cached_hash().as_i64();
         let joined_row = HashableRow::new(joined_rowid, combined_values);
-
-        // Add to output with combined weight
-        let combined_weight = left_weight * right_weight;
         output.changes.push((joined_row, combined_weight as isize));
     }
 
