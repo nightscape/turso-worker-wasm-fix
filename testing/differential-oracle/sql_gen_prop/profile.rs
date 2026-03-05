@@ -357,6 +357,22 @@ impl StatementProfile {
         }
     }
 
+    /// Builder method to create a matview-heavy profile that biases toward
+    /// write-heavy DML with frequent matview creation and reopens.
+    pub fn matview_heavy(self) -> Self {
+        Self {
+            select: WeightedProfile::new(15),
+            insert: WeightedProfile::new(40),
+            update: WeightedProfile::new(20),
+            delete: WeightedProfile::new(10),
+            create_materialized_view_weight: 8,
+            drop_materialized_view_weight: 2,
+            reopen_database_weight: 3,
+            generation: self.generation,
+            ..Self::default().none()
+        }
+    }
+
     // Builder methods for DML
 
     /// Builder method to set SELECT weight.

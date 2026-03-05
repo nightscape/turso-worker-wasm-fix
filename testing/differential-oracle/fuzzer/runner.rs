@@ -55,6 +55,9 @@ pub struct SimConfig {
     pub mvcc: bool,
     /// Whether to enable materialized view fuzzing (Turso IVM vs SQLite regular views).
     pub matview: bool,
+    /// Probability (0.0–1.0) that a DML statement starts a batch transaction
+    /// collecting 2–10 DML statements wrapped in BEGIN/COMMIT.
+    pub batch_dml_probability: f64,
 }
 
 impl Default for SimConfig {
@@ -71,6 +74,7 @@ impl Default for SimConfig {
             tree_mode: TreeMode::default(),
             mvcc: false,
             matview: false,
+            batch_dml_probability: 0.0,
         }
     }
 }
@@ -475,6 +479,60 @@ impl Fuzzer {
                 continue;
             }
 
+            // Batch transaction: with some probability, collect multiple DML
+            // statements into a BEGIN/COMMIT transaction before executing.
+            let is_dml = !stmt.is_ddl && !stmt.is_matview_ddl && !stmt.is_reopen;
+            let should_batch = is_dml
+                && self.config.batch_dml_probability > 0.0
+                && {
+                    let roll: f64 =
+                        self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
+                    roll < self.config.batch_dml_probability
+                };
+
+            if should_batch {
+                let batch_size: usize =
+                    2 + (self.rng.borrow_mut().next_u64() as usize % 9); // 2-10
+                let mut batch_stmts = vec![stmt];
+                for _ in 1..batch_size {
+                    let next = generator.generate_with_matviews(&schema, &matview_info)?;
+                    if next.is_ddl || next.is_matview_ddl || next.is_reopen {
+                        break;
+                    }
+                    batch_stmts.push(next);
+                }
+
+                executed_sql.push("BEGIN TRANSACTION".to_string());
+                DifferentialOracle::execute_turso(&self.turso_conn, "BEGIN TRANSACTION");
+                self.sqlite_conn
+                    .execute("BEGIN TRANSACTION", [])
+                    .ok();
+
+                for batch_stmt in &batch_stmts {
+                    DifferentialOracle::execute_turso(&self.turso_conn, &batch_stmt.sql);
+                    DifferentialOracle::execute_sqlite(&self.sqlite_conn, &batch_stmt.sql);
+                    executed_sql.push(batch_stmt.sql.clone());
+                    stats.statements_executed += 1;
+                }
+
+                executed_sql.push("COMMIT".to_string());
+                DifferentialOracle::execute_turso(&self.turso_conn, "COMMIT");
+                self.sqlite_conn.execute("COMMIT", []).ok();
+
+                if self.config.verbose {
+                    tracing::info!(
+                        "Batch transaction at {i}: {} statements",
+                        batch_stmts.len()
+                    );
+                }
+
+                if !matview_info.is_empty() {
+                    self.verify_matviews_match(&matview_info, stats, executed_sql)?;
+                }
+
+                continue;
+            }
+
             // Execute on both databases and check oracle.
             // catch_unwind so that a panic inside Turso still reports
             // stats and the offending SQL instead of just a stack trace.
@@ -535,6 +593,10 @@ impl Fuzzer {
                     }
                     return Err(anyhow::anyhow!("Oracle failure: {reason}"));
                 }
+            }
+
+            if is_dml && !matview_info.is_empty() {
+                self.verify_matviews_match(&matview_info, stats, executed_sql)?;
             }
 
             if stmt.is_ddl {
@@ -836,6 +898,35 @@ impl Fuzzer {
         tracing::info!("Post-reopen verification passed: all tables/matviews match");
         Ok(())
     }
+
+    /// Verify that all matviews have matching data between Turso and SQLite.
+    fn verify_matviews_match(
+        &self,
+        matview_info: &HashMap<String, Vec<sql_gen_prop::ColumnDef>>,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+    ) -> Result<()> {
+        for name in matview_info.keys() {
+            let sql = format!("SELECT * FROM \"{name}\" ORDER BY rowid");
+            let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &sql);
+            let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, &sql);
+            if matches!(sqlite_result, QueryResult::Error(_))
+                || matches!(turso_result, QueryResult::Error(_))
+            {
+                continue;
+            }
+            if turso_result != sqlite_result {
+                stats.oracle_failures += 1;
+                executed_sql.push(format!(
+                    "-- MATVIEW VERIFY FAILED: '{name}' data mismatch"
+                ));
+                bail!(
+                    "Matview data mismatch in '{name}':\n  Turso:  {turso_result:?}\n  SQLite: {sqlite_result:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Extract the view name from a CREATE [MATERIALIZED] VIEW or DROP VIEW SQL string.
@@ -896,6 +987,7 @@ mod tests {
             tree_mode: TreeMode::default(),
             mvcc: false,
             matview: false,
+            batch_dml_probability: 0.0,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());

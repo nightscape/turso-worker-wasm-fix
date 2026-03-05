@@ -69,21 +69,27 @@ pub enum WriteRow {
     GetRecord,
     Delete {
         rowid: i64,
+        sought: bool,
     },
-    DeleteIndex,
+    DeleteIndex {
+        sought: bool,
+    },
     ComputeNewRowId {
         final_weight: isize,
     },
     InsertNew {
         rowid: i64,
         final_weight: isize,
+        sought: bool,
     },
     InsertIndex {
         rowid: i64,
+        sought: bool,
     },
     UpdateExisting {
         rowid: i64,
         final_weight: isize,
+        sought: bool,
     },
     Done,
 }
@@ -180,42 +186,49 @@ impl WriteRow {
 
                         let final_weight = existing_weight + weight;
                         if final_weight <= 0 {
-                            // Store index_key for later deletion of index entry
-                            *self = WriteRow::Delete { rowid }
+                            *self = WriteRow::Delete {
+                                rowid,
+                                sought: false,
+                            }
                         } else {
-                            // Store the rowid for update
                             *self = WriteRow::UpdateExisting {
                                 rowid,
                                 final_weight,
+                                sought: false,
                             }
                         }
                     }
                 }
-                WriteRow::Delete { rowid } => {
-                    // Seek to the row and delete it
-                    return_if_io!(cursors
-                        .table_cursor
-                        .seek(SeekKey::TableRowId(*rowid), SeekOp::GE { eq_only: true }));
-
-                    return_if_io!(cursors.table_cursor.delete());
-                    *self = WriteRow::DeleteIndex;
-                }
-                WriteRow::DeleteIndex => {
-                    // Re-seek the index cursor to ensure it's positioned correctly.
-                    // The cursor position may have been invalidated after I/O yields.
-                    let index_values = index_key.clone();
-                    let index_record =
-                        ImmutableRecord::from_values(&index_values, index_values.len())?;
-                    let res = return_if_io!(cursors.index_cursor.seek(
-                        SeekKey::IndexKey(&index_record),
-                        SeekOp::GE { eq_only: true }
-                    ));
-
-                    // Only delete if we found the entry (it might have been deleted already)
-                    if matches!(res, SeekResult::Found) {
-                        return_if_io!(cursors.index_cursor.delete());
+                WriteRow::Delete { rowid, sought } => {
+                    let rowid = *rowid;
+                    if !*sought {
+                        return_if_io!(cursors
+                            .table_cursor
+                            .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
+                        *self = WriteRow::Delete { rowid, sought: true };
+                    } else {
+                        return_if_io!(cursors.table_cursor.delete());
+                        *self = WriteRow::DeleteIndex { sought: false };
                     }
-                    *self = WriteRow::Done;
+                }
+                WriteRow::DeleteIndex { sought } => {
+                    if !*sought {
+                        let index_values = index_key.clone();
+                        let index_record =
+                            ImmutableRecord::from_values(&index_values, index_values.len())?;
+                        let res = return_if_io!(cursors.index_cursor.seek(
+                            SeekKey::IndexKey(&index_record),
+                            SeekOp::GE { eq_only: true }
+                        ));
+                        if !matches!(res, SeekResult::Found) {
+                            *self = WriteRow::Done;
+                        } else {
+                            *self = WriteRow::DeleteIndex { sought: true };
+                        }
+                    } else {
+                        return_if_io!(cursors.index_cursor.delete());
+                        *self = WriteRow::Done;
+                    }
                 }
                 WriteRow::ComputeNewRowId { final_weight } => {
                     // Find the last rowid to compute the next one
@@ -233,80 +246,91 @@ impl WriteRow {
                         }
                     };
 
-                    // Transition to InsertNew with the computed rowid
                     *self = WriteRow::InsertNew {
                         rowid,
                         final_weight: *final_weight,
+                        sought: false,
                     };
                 }
                 WriteRow::InsertNew {
                     rowid,
                     final_weight,
+                    sought,
                 } => {
                     let rowid_val = *rowid;
                     let final_weight_val = *final_weight;
-
-                    // Seek to where we want to insert
-                    // The insert will position the cursor correctly
-                    return_if_io!(cursors.table_cursor.seek(
-                        SeekKey::TableRowId(rowid_val),
-                        SeekOp::GE { eq_only: false }
-                    ));
-
-                    // Build the complete record with weight
-                    // Use the function parameter record_values directly
-                    let mut complete_record = record_values.clone();
-                    complete_record.push(Value::from_i64(final_weight_val as i64));
-
-                    // Create an ImmutableRecord from the values
-                    let immutable_record =
-                        ImmutableRecord::from_values(&complete_record, complete_record.len())?;
-                    let btree_key = BTreeKey::new_table_rowid(rowid_val, Some(&immutable_record));
-
-                    return_if_io!(cursors.table_cursor.insert(&btree_key));
-                    *self = WriteRow::InsertIndex { rowid: rowid_val };
+                    if !*sought {
+                        return_if_io!(cursors.table_cursor.seek(
+                            SeekKey::TableRowId(rowid_val),
+                            SeekOp::GE { eq_only: false }
+                        ));
+                        *self = WriteRow::InsertNew {
+                            rowid: rowid_val,
+                            final_weight: final_weight_val,
+                            sought: true,
+                        };
+                    } else {
+                        let mut complete_record = record_values.clone();
+                        complete_record.push(Value::from_i64(final_weight_val as i64));
+                        let immutable_record =
+                            ImmutableRecord::from_values(&complete_record, complete_record.len())?;
+                        let btree_key =
+                            BTreeKey::new_table_rowid(rowid_val, Some(&immutable_record));
+                        return_if_io!(cursors.table_cursor.insert(&btree_key));
+                        *self = WriteRow::InsertIndex {
+                            rowid: rowid_val,
+                            sought: false,
+                        };
+                    }
                 }
-                WriteRow::InsertIndex { rowid } => {
-                    // Always re-seek the index cursor before inserting.
-                    // Cursor position and internal write state are NOT preserved
-                    // across I/O yields — the PageStack gets cleared but the
-                    // BTreeCursor's CursorState is not reset (issue #4089).
+                WriteRow::InsertIndex { rowid, sought } => {
+                    let rowid = *rowid;
                     let mut index_values = index_key.clone();
-                    index_values.push(Value::from_i64(*rowid));
+                    index_values.push(Value::from_i64(rowid));
                     let index_record =
                         ImmutableRecord::from_values(&index_values, index_values.len())?;
 
-                    return_if_io!(cursors.index_cursor.seek(
-                        SeekKey::IndexKey(&index_record),
-                        SeekOp::GE { eq_only: false }
-                    ));
-
-                    let index_btree_key = BTreeKey::new_index_key(&index_record);
-                    return_if_io!(cursors.index_cursor.insert(&index_btree_key));
-                    *self = WriteRow::Done;
+                    if !*sought {
+                        return_if_io!(cursors.index_cursor.seek(
+                            SeekKey::IndexKey(&index_record),
+                            SeekOp::GE { eq_only: false }
+                        ));
+                        *self = WriteRow::InsertIndex {
+                            rowid,
+                            sought: true,
+                        };
+                    } else {
+                        let index_btree_key = BTreeKey::new_index_key(&index_record);
+                        return_if_io!(cursors.index_cursor.insert(&index_btree_key));
+                        *self = WriteRow::Done;
+                    }
                 }
                 WriteRow::UpdateExisting {
                     rowid,
                     final_weight,
+                    sought,
                 } => {
-                    // Re-seek the table cursor. Cursor position may be
-                    // invalidated by I/O yields (issue #4089).
-                    return_if_io!(cursors
-                        .table_cursor
-                        .seek(SeekKey::TableRowId(*rowid), SeekOp::GE { eq_only: true }));
-
-                    // Build the complete record with weight
-                    let mut complete_record = record_values.clone();
-                    complete_record.push(Value::from_i64(*final_weight as i64));
-
-                    // Create an ImmutableRecord from the values
-                    let immutable_record =
-                        ImmutableRecord::from_values(&complete_record, complete_record.len())?;
-                    let btree_key = BTreeKey::new_table_rowid(*rowid, Some(&immutable_record));
-
-                    // BTree insert with existing key will replace the old value
-                    return_if_io!(cursors.table_cursor.insert(&btree_key));
-                    *self = WriteRow::Done;
+                    let rowid = *rowid;
+                    let final_weight = *final_weight;
+                    if !*sought {
+                        return_if_io!(cursors
+                            .table_cursor
+                            .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
+                        *self = WriteRow::UpdateExisting {
+                            rowid,
+                            final_weight,
+                            sought: true,
+                        };
+                    } else {
+                        let mut complete_record = record_values.clone();
+                        complete_record.push(Value::from_i64(final_weight as i64));
+                        let immutable_record =
+                            ImmutableRecord::from_values(&complete_record, complete_record.len())?;
+                        let btree_key =
+                            BTreeKey::new_table_rowid(rowid, Some(&immutable_record));
+                        return_if_io!(cursors.table_cursor.insert(&btree_key));
+                        *self = WriteRow::Done;
+                    }
                 }
                 WriteRow::Done => {
                     return Ok(IOResult::Done(()));
@@ -615,7 +639,10 @@ mod tests {
             Value::from_i64(new_elem_id),
             Value::Null,
         ];
-        let mut wr = WriteRow::InsertIndex { rowid };
+        let mut wr = WriteRow::InsertIndex {
+            rowid,
+            sought: false,
+        };
         pager
             .io
             .block(|| wr.write_row(&mut cursors, index_key.clone(), record_values.clone(), 1))

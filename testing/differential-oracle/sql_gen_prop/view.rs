@@ -444,29 +444,57 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                         .boxed();
                     }
                     let (id_col, parent_col) = int_cols[0].clone();
-                    let select_sql = format!(
-                        "WITH RECURSIVE tree(id, parent_id, depth) AS (\
-                        SELECT {id_col}, {parent_col}, 0 FROM {table_name} \
-                        UNION ALL \
-                        SELECT {table_name}.{id_col}, {table_name}.{parent_col}, tree.depth + 1 \
-                        FROM {table_name} JOIN tree ON {table_name}.{parent_col} = tree.id \
-                        WHERE tree.depth < 10\
-                        ) SELECT * FROM tree"
-                    );
-                    let output_columns = vec![
-                        ColumnDef::new("id", DataType::Integer),
-                        ColumnDef::new("parent_id", DataType::Integer),
-                        ColumnDef::new("depth", DataType::Integer),
-                    ];
-                    Just(CreateViewStatement {
-                        materialized,
-                        if_not_exists,
-                        view_name,
-                        columns: vec![],
-                        select_sql,
-                        output_columns,
-                    })
-                    .boxed()
+                    let all = (*all_sources_inner).clone();
+                    let base_table_name = table_name.clone();
+                    (any::<bool>(), proptest::sample::select(all))
+                        .prop_map(
+                            move |(use_outer_join, join_table)| {
+                                let cte = format!(
+                                    "WITH RECURSIVE tree(id, parent_id, depth) AS (\
+                                    SELECT {id_col}, {parent_col}, 0 FROM {base_table_name} \
+                                    UNION ALL \
+                                    SELECT {base_table_name}.{id_col}, {base_table_name}.{parent_col}, tree.depth + 1 \
+                                    FROM {base_table_name} JOIN tree ON {base_table_name}.{parent_col} = tree.id \
+                                    WHERE tree.depth < 10\
+                                    ) "
+                                );
+                                let join_candidate_ok = use_outer_join
+                                    && join_table.name != base_table_name
+                                    && !join_table.columns.is_empty();
+                                if join_candidate_ok {
+                                    let jt = join_table.qualified_name();
+                                    let jcol = &join_table.columns[0].name;
+                                    let select_sql = format!(
+                                        "{cte}SELECT {jt}.* FROM tree JOIN {jt} ON tree.id = {jt}.{jcol}"
+                                    );
+                                    let output_columns = join_table.columns.clone();
+                                    CreateViewStatement {
+                                        materialized,
+                                        if_not_exists,
+                                        view_name: view_name.clone(),
+                                        columns: vec![],
+                                        select_sql,
+                                        output_columns,
+                                    }
+                                } else {
+                                    let select_sql = format!("{cte}SELECT * FROM tree");
+                                    let output_columns = vec![
+                                        ColumnDef::new("id", DataType::Integer),
+                                        ColumnDef::new("parent_id", DataType::Integer),
+                                        ColumnDef::new("depth", DataType::Integer),
+                                    ];
+                                    CreateViewStatement {
+                                        materialized,
+                                        if_not_exists,
+                                        view_name: view_name.clone(),
+                                        columns: vec![],
+                                        select_sql,
+                                        output_columns,
+                                    }
+                                }
+                            },
+                        )
+                        .boxed()
                 }
                 ViewSelectKind::RecursiveCounter => {
                     (3u32..=20u32)

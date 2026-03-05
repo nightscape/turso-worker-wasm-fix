@@ -62,6 +62,10 @@ struct Args {
     /// Enable materialized view fuzzing (Turso IVM vs SQLite regular views).
     #[arg(long)]
     matview: bool,
+
+    /// Probability (0.0–1.0) that a DML statement starts a batch transaction (2–10 stmts in BEGIN/COMMIT).
+    #[arg(long, default_value_t = 0.0)]
+    batch_probability: f64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -247,6 +251,7 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         },
         mvcc: args.mvcc,
         matview: args.matview,
+        batch_dml_probability: args.batch_probability,
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);
