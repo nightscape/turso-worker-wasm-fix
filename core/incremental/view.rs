@@ -3023,8 +3023,8 @@ mod shuttle_ivm_tests {
                 enable_encryption: false,
                 enable_index_method: false,
                 enable_autovacuum: false,
-                enable_triggers: false,
                 enable_attach: false,
+                enable_generated_columns: false,
             },
             None,
         )
@@ -3185,8 +3185,8 @@ mod concurrent_ivm_tests {
                 enable_encryption: false,
                 enable_index_method: false,
                 enable_autovacuum: false,
-                enable_triggers: false,
                 enable_attach: false,
+                enable_generated_columns: false,
             },
             None,
         )

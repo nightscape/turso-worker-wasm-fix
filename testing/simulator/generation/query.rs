@@ -123,6 +123,13 @@ fn random_create_materialized_view<R: rand::Rng + ?Sized>(
         }
     }
 
+    // 20% chance to generate a chained matview (JOIN base table with existing matview)
+    if rng.random_bool(0.2) {
+        if let Some(select) = try_generate_chained_matview_select(rng, conn_ctx) {
+            return Query::CreateMaterializedView(CreateMaterializedView { name, select });
+        }
+    }
+
     // Default: simple SELECT * FROM table
     let table = conn_ctx.tables().choose(rng).unwrap();
     let select = Select::simple(
@@ -204,6 +211,26 @@ fn try_generate_recursive_cte_select<R: rand::Rng + ?Sized>(
         parent_column,
         content_columns,
         10, // max_depth (unused but required by API)
+    ))
+}
+
+/// Try to generate a chained matview SELECT that references an existing matview.
+/// Returns None if no materialized views exist.
+fn try_generate_chained_matview_select<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    conn_ctx: &impl GenerationContext,
+) -> Option<Select> {
+    use sql_generation::model::query::predicate::Predicate;
+
+    let matviews: Vec<_> = conn_ctx.views().iter().filter(|v| v.materialized).collect();
+    if matviews.is_empty() {
+        return None;
+    }
+
+    let matview = matviews.choose(rng).unwrap();
+    Some(Select::simple(
+        matview.name.clone(),
+        Predicate::true_(),
     ))
 }
 

@@ -289,6 +289,49 @@ impl Profile {
         profile
     }
 
+    /// Profile for testing IVM under page cache pressure with chained matviews.
+    /// Low cache size forces evictions while cascading IVM updates hold btree cursors.
+    pub fn matview_pressure() -> Self {
+        let profile = Profile {
+            io: IOProfile {
+                fault: FaultProfile {
+                    enable: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            query: QueryProfile {
+                check_after_dml: false,
+                select_weight: 10,
+                create_table_weight: 20,
+                create_index_weight: 10,
+                insert_weight: 50,
+                update_weight: 10,
+                delete_weight: 5,
+                drop_table_weight: 0,
+                alter_table_weight: 0,
+                drop_index: 0,
+                pragma_weight: 0,
+                create_matview_weight: 25,
+                drop_matview_weight: 5,
+                enable_cdc_weight: 20,
+                enable_transaction_batching: false,
+                transaction_batch_start_probability: 0.0,
+                transaction_batch_commit_probability: 0.0,
+                enable_coordinated_matview_scenario: true,
+                ..Default::default()
+            },
+            mvcc: false,
+            enable_views: true,
+            max_connections: 1,
+            cache_size_pages: Some(200),
+            differential_required: true,
+            integrity_check_probability: 0.1,
+        };
+        profile.validate().unwrap();
+        profile
+    }
+
     pub fn parse_from_type(profile_type: ProfileType) -> anyhow::Result<Self> {
         let profile = match profile_type {
             ProfileType::Default => Self::default(),
@@ -299,6 +342,7 @@ impl Profile {
             ProfileType::WriteStress => Self::write_stress(),
             ProfileType::SavepointStress => Self::savepoint_stress(),
             ProfileType::MatviewCdc => Self::matview_cdc(),
+            ProfileType::MatviewPressure => Self::matview_pressure(),
             ProfileType::Custom(path) => {
         Self::parse(path).with_context(|| "failed to parse JSON profile")?
         }
@@ -342,6 +386,7 @@ pub enum ProfileType {
     WriteStress,
     SavepointStress,
     MatviewCdc,
+    MatviewPressure,
     #[strum(disabled)]
     Custom(PathBuf),
 }

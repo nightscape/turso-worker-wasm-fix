@@ -53,9 +53,10 @@ impl InteractionPlan {
                 // Generate coordinated matview scenario
                 let scenario = CoordinatedMatviewScenario::generate();
 
-                // Build all setup queries: CREATE TABLEs, initial INSERTs, CREATE MATERIALIZED VIEWs
+                // Build all setup queries: CREATE TABLEs, CREATE INDEXes, initial INSERTs, CREATE MATERIALIZED VIEWs
                 let mut setup_queries = Vec::new();
                 setup_queries.extend(scenario.create_table_queries());
+                setup_queries.extend(scenario.create_index_queries());
                 setup_queries.extend(scenario.initial_insert_queries());
                 setup_queries.extend(scenario.create_matview_queries());
 
@@ -622,6 +623,22 @@ impl CoordinatedMatviewScenario {
             ],
         };
 
+        // Add more initial block rows for page pressure
+        let blocks = CoordinatedTable {
+            name: blocks.name,
+            columns: blocks.columns,
+            initial_rows: vec![
+                vec!["100".to_string(), "NULL".to_string(), "'Root_block'".to_string()],
+                vec!["101".to_string(), "100".to_string(), "'Child_A'".to_string()],
+                vec!["102".to_string(), "100".to_string(), "'Child_B'".to_string()],
+                vec!["103".to_string(), "101".to_string(), "'Grandchild_A1'".to_string()],
+                vec!["104".to_string(), "101".to_string(), "'Grandchild_A2'".to_string()],
+                vec!["105".to_string(), "102".to_string(), "'Grandchild_B1'".to_string()],
+                vec!["106".to_string(), "102".to_string(), "'Grandchild_B2'".to_string()],
+                vec!["107".to_string(), "103".to_string(), "'Great_grandchild'".to_string()],
+            ],
+        };
+
         let current_focus = CoordinatedMatview {
             name: "current_focus".to_string(),
             select_sql: "SELECT nc.*, nh.block_id, nh.created_at FROM navigation_cursor nc INNER JOIN navigation_history nh ON nc.history_id = nh.id".to_string(),
@@ -632,9 +649,51 @@ impl CoordinatedMatviewScenario {
             select_sql: "SELECT * FROM blocks".to_string(),
         };
 
+        // Chained matviews: depend on other matviews to trigger cascading IVM updates
+        let watch_view_main = CoordinatedMatview {
+            name: "watch_view_main".to_string(),
+            select_sql: "SELECT b.id, b.content FROM blocks b INNER JOIN current_focus cf ON b.parent_id = cf.block_id".to_string(),
+        };
+
+        let watch_view_sidebar = CoordinatedMatview {
+            name: "watch_view_sidebar".to_string(),
+            select_sql: "SELECT b.id, b.parent_id FROM blocks b INNER JOIN blocks_with_paths bwp ON b.id = bwp.id".to_string(),
+        };
+
+        // Filler tables with indexes to create btree page pressure
+        let mut base_tables = vec![navigation_history, navigation_cursor, blocks];
+        for i in 0..12 {
+            let filler = CoordinatedTable {
+                name: format!("filler_{}", i),
+                columns: vec![
+                    ("id".to_string(), "INTEGER PRIMARY KEY".to_string()),
+                    ("val_a".to_string(), "INTEGER".to_string()),
+                    ("val_b".to_string(), "INTEGER".to_string()),
+                    ("label".to_string(), "TEXT".to_string()),
+                ],
+                initial_rows: (0..5)
+                    .map(|r| {
+                        let row_id = i * 100 + r;
+                        vec![
+                            format!("{}", row_id),
+                            format!("{}", row_id * 7),
+                            format!("{}", row_id * 13),
+                            format!("'filler_{}_row_{}'", i, r),
+                        ]
+                    })
+                    .collect(),
+            };
+            base_tables.push(filler);
+        }
+
         Self {
-            base_tables: vec![navigation_history, navigation_cursor, blocks],
-            matviews: vec![current_focus, blocks_with_paths],
+            base_tables,
+            matviews: vec![
+                current_focus,
+                blocks_with_paths,
+                watch_view_main,
+                watch_view_sidebar,
+            ],
         }
     }
 
@@ -711,59 +770,147 @@ impl CoordinatedMatviewScenario {
             .collect()
     }
 
+    /// Generate CREATE INDEX queries for filler tables
+    pub fn create_index_queries(&self) -> Vec<Query> {
+        use sql_generation::model::query::CreateIndex;
+        use sql_generation::model::table::Index;
+        use turso_parser::ast::SortOrder;
+
+        self.base_tables
+            .iter()
+            .filter(|t| t.name.starts_with("filler_"))
+            .map(|t| {
+                Query::CreateIndex(CreateIndex {
+                    index: Index {
+                        table_name: t.name.clone(),
+                        index_name: format!("idx_{}_val_a", t.name),
+                        columns: vec![("val_a".to_string(), SortOrder::Asc)],
+                    },
+                })
+            })
+            .collect()
+    }
+
     /// Generate CREATE MATERIALIZED VIEW queries
     pub fn create_matview_queries(&self) -> Vec<Query> {
-        use sql_generation::model::query::predicate::Predicate;
-        use sql_generation::model::query::select::{
-            FromClause, ResultColumn, SelectBody, SelectInner, SelectTable,
-        };
-        use sql_generation::model::query::{CreateMaterializedView, Select};
-        use sql_generation::model::table::JoinedTable;
-        use turso_parser::ast::Distinctness;
+        use sql_generation::model::query::CreateMaterializedView;
 
         self.matviews
             .iter()
             .map(|mv| {
-                // For current_focus, generate a proper join query
-                let select = if mv.name == "current_focus" {
-                    Select {
-                        with: None,
-                        body: SelectBody {
-                            select: Box::new(SelectInner {
-                                distinctness: Distinctness::All,
-                                columns: vec![ResultColumn::Star],
-                                from: Some(FromClause {
-                                    table: SelectTable::Table(
-                                        "navigation_cursor".to_string(),
-                                        Some("nc".to_string()),
-                                    ),
-                                    joins: vec![JoinedTable {
-                                        table: "navigation_history".to_string(),
-                                        alias: Some("nh".to_string()),
-                                        join_type: sql_generation::model::table::JoinType::Inner,
-                                        on: Predicate::eq_bare(
-                                            Predicate::qualified_column("nc", "history_id"),
-                                            Predicate::qualified_column("nh", "id"),
-                                        ),
-                                    }],
-                                }),
-                                where_clause: Predicate::true_(),
-                                order_by: None,
-                            }),
-                            compounds: vec![],
-                        },
-                        limit: None,
-                    }
-                } else {
-                    // Simple SELECT * FROM blocks for blocks_with_paths
-                    Select::simple("blocks".to_string(), Predicate::true_())
-                };
-
+                let select = Self::build_matview_select(mv);
                 Query::CreateMaterializedView(CreateMaterializedView {
                     name: mv.name.clone(),
                     select,
                 })
             })
             .collect()
+    }
+
+    fn build_matview_select(mv: &CoordinatedMatview) -> sql_generation::model::query::Select {
+        use sql_generation::model::query::predicate::Predicate;
+        use sql_generation::model::query::select::{
+            FromClause, ResultColumn, SelectBody, SelectInner, SelectTable,
+        };
+        use sql_generation::model::query::Select;
+        use sql_generation::model::table::JoinedTable;
+        use turso_parser::ast::Distinctness;
+
+        match mv.name.as_str() {
+            "current_focus" => Select {
+                with: None,
+                body: SelectBody {
+                    select: Box::new(SelectInner {
+                        distinctness: Distinctness::All,
+                        columns: vec![ResultColumn::Star],
+                        from: Some(FromClause {
+                            table: SelectTable::Table(
+                                "navigation_cursor".to_string(),
+                                Some("nc".to_string()),
+                            ),
+                            joins: vec![JoinedTable {
+                                table: "navigation_history".to_string(),
+                                alias: Some("nh".to_string()),
+                                join_type: sql_generation::model::table::JoinType::Inner,
+                                on: Predicate::eq_bare(
+                                    Predicate::qualified_column("nc", "history_id"),
+                                    Predicate::qualified_column("nh", "id"),
+                                ),
+                            }],
+                        }),
+                        where_clause: Predicate::true_(),
+                        order_by: None,
+                    }),
+                    compounds: vec![],
+                },
+                limit: None,
+            },
+            "watch_view_main" => Select {
+                with: None,
+                body: SelectBody {
+                    select: Box::new(SelectInner {
+                        distinctness: Distinctness::All,
+                        columns: vec![
+                            ResultColumn::Expr(Predicate::qualified_column("b", "id")),
+                            ResultColumn::Expr(Predicate::qualified_column("b", "content")),
+                        ],
+                        from: Some(FromClause {
+                            table: SelectTable::Table(
+                                "blocks".to_string(),
+                                Some("b".to_string()),
+                            ),
+                            joins: vec![JoinedTable {
+                                table: "current_focus".to_string(),
+                                alias: Some("cf".to_string()),
+                                join_type: sql_generation::model::table::JoinType::Inner,
+                                on: Predicate::eq_bare(
+                                    Predicate::qualified_column("b", "parent_id"),
+                                    Predicate::qualified_column("cf", "block_id"),
+                                ),
+                            }],
+                        }),
+                        where_clause: Predicate::true_(),
+                        order_by: None,
+                    }),
+                    compounds: vec![],
+                },
+                limit: None,
+            },
+            "watch_view_sidebar" => Select {
+                with: None,
+                body: SelectBody {
+                    select: Box::new(SelectInner {
+                        distinctness: Distinctness::All,
+                        columns: vec![
+                            ResultColumn::Expr(Predicate::qualified_column("b", "id")),
+                            ResultColumn::Expr(Predicate::qualified_column("b", "parent_id")),
+                        ],
+                        from: Some(FromClause {
+                            table: SelectTable::Table(
+                                "blocks".to_string(),
+                                Some("b".to_string()),
+                            ),
+                            joins: vec![JoinedTable {
+                                table: "blocks_with_paths".to_string(),
+                                alias: Some("bwp".to_string()),
+                                join_type: sql_generation::model::table::JoinType::Inner,
+                                on: Predicate::eq_bare(
+                                    Predicate::qualified_column("b", "id"),
+                                    Predicate::qualified_column("bwp", "id"),
+                                ),
+                            }],
+                        }),
+                        where_clause: Predicate::true_(),
+                        order_by: None,
+                    }),
+                    compounds: vec![],
+                },
+                limit: None,
+            },
+            _ => {
+                // Default: SELECT * FROM <first word of select_sql after FROM>
+                Select::simple("blocks".to_string(), Predicate::true_())
+            }
+        }
     }
 }
