@@ -22,7 +22,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// Struct to hold both table and index cursors for DBSP state operations
+/// Struct to hold both table and index cursors for DBSP state operations.
 pub struct DbspStateCursors {
     /// Cursor for the DBSP state table
     pub table_cursor: BTreeCursor,
@@ -37,6 +37,13 @@ impl DbspStateCursors {
             table_cursor,
             index_cursor,
         }
+    }
+}
+
+/// Debug omits cursor internals since BTreeCursor doesn't implement Debug.
+impl std::fmt::Debug for DbspStateCursors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbspStateCursors").finish_non_exhaustive()
     }
 }
 

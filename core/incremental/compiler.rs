@@ -246,6 +246,8 @@ pub enum ExecuteState {
         current_index: usize,
         /// Collected deltas from processed inputs
         input_deltas: Vec<Delta>,
+        /// Cursors persisted across I/O yields so operator state stays consistent
+        temp_cursors: Option<Box<DbspStateCursors>>,
     },
 
     /// Processing a specific node in the circuit
@@ -268,6 +270,8 @@ pub enum ExecuteState {
         sub_state: Box<ExecuteState>,
         /// Input data (for sub-executions)
         input_data: InputDeltas,
+        /// Cursors persisted across I/O yields so operator state stays consistent
+        temp_cursors: Option<Box<DbspStateCursors>>,
     },
 }
 
@@ -940,6 +944,7 @@ impl DbspCircuit {
                                     input_data: input_data.clone(),
                                 }),
                                 input_data,
+                                temp_cursors: None,
                             };
                         }
                         _ => {
@@ -963,6 +968,7 @@ impl DbspCircuit {
                                 input_states,
                                 current_index: 0,
                                 input_deltas: Vec::new(),
+                                temp_cursors: None,
                             };
                         }
                     }
@@ -971,6 +977,7 @@ impl DbspCircuit {
                     input_states,
                     current_index,
                     input_deltas,
+                    temp_cursors,
                 } => {
                     if *current_index >= input_states.len() {
                         // All inputs processed
@@ -986,18 +993,25 @@ impl DbspCircuit {
                         // Get the (node_id, state) pair for the current index
                         let (input_node_id, input_state) = &mut input_states[*current_index];
 
-                        // Create temporary cursors for the recursive call
-                        let mut temp_cursors = self.new_state_cursors(pager.clone())?;
+                        // Reuse persisted cursors across I/O yields so operator
+                        // state (e.g. WriteRow::InsertIndex { sought: true })
+                        // stays consistent with the cursor's page stack position.
+                        if temp_cursors.is_none() {
+                            *temp_cursors = Some(Box::new(self.new_state_cursors(pager.clone())?));
+                        }
+                        let tc = temp_cursors.as_mut().unwrap();
 
                         let delta = return_if_io!(self.execute_node(
                             *input_node_id,
                             pager.clone(),
                             input_state,
                             commit_operators,
-                            &mut temp_cursors
+                            tc
                         ));
                         input_deltas.push(delta);
                         *current_index += 1;
+                        // Reset cursors for next input's subtree
+                        *temp_cursors = None;
                     }
                 }
                 ExecuteState::ProcessingNode { eval_state } => {
@@ -1018,6 +1032,7 @@ impl DbspCircuit {
                     delay_name,
                     sub_state,
                     input_data,
+                    temp_cursors,
                 } => {
                     let delay_key = format!("__delay_{delay_name}");
                     let nid = *node_id;
@@ -1054,8 +1069,11 @@ impl DbspCircuit {
 
                     match state {
                         RecursiveState::Init => {
-                            // Create temporary cursors for the recursive call
-                            let mut temp_cursors = self.new_state_cursors(pager.clone())?;
+                            if temp_cursors.is_none() {
+                                *temp_cursors =
+                                    Some(Box::new(self.new_state_cursors(pager.clone())?));
+                            }
+                            let tc = temp_cursors.as_mut().unwrap();
 
                             // Execute the base case
                             let base_delta = return_if_io!(self.execute_node(
@@ -1063,8 +1081,9 @@ impl DbspCircuit {
                                 pager.clone(),
                                 sub_state,
                                 commit_operators,
-                                &mut temp_cursors
+                                tc
                             ));
+                            *temp_cursors = None;
 
                             // Get the operator and initialize it
                             let node = self.nodes.get_mut(&nid).ok_or_else(|| {
@@ -1106,17 +1125,20 @@ impl DbspCircuit {
                             });
                         }
                         RecursiveState::Iterating { iteration } => {
-                            // Create temporary cursors for the recursive call
-                            let mut temp_cursors = self.new_state_cursors(pager.clone())?;
+                            if temp_cursors.is_none() {
+                                *temp_cursors =
+                                    Some(Box::new(self.new_state_cursors(pager.clone())?));
+                            }
+                            let tc = temp_cursors.as_mut().unwrap();
 
-                            // Execute the recursive step
                             let step_delta = return_if_io!(self.execute_node(
                                 *recursive_step_id,
                                 pager.clone(),
                                 sub_state,
                                 commit_operators,
-                                &mut temp_cursors
+                                tc
                             ));
+                            *temp_cursors = None;
 
                             // Get the operator and process iteration result
                             let node = self.nodes.get_mut(&nid).ok_or_else(|| {

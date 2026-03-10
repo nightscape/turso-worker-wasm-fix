@@ -66,7 +66,18 @@ fn read_next_join_row(
         .index_cursor
         .seek(SeekKey::IndexKey(&index_record), seek_op));
 
-    if !matches!(seek_result, SeekResult::Found) {
+    let found = match seek_result {
+        SeekResult::Found => true,
+        SeekResult::NotFound => false,
+        SeekResult::TryAdvance => {
+            // Cursor is at the leaf page boundary — the entry may be on the next page.
+            // Advance the cursor and check if it has a record.
+            return_if_io!(cursors.index_cursor.next());
+            cursors.index_cursor.has_record()
+        }
+    };
+
+    if !found {
         return Ok(IOResult::Done(None));
     }
 
@@ -282,7 +293,7 @@ impl JoinEvalState {
                             .iter()
                             .map(|&idx| right_row.values.get(idx).cloned().unwrap_or(Value::Null))
                             .collect();
-                        let right_key = HashableRow::new(0, key_values);
+                        let right_key = HashableRow::new(0, key_values.clone());
 
                         let next_row = return_if_io!(read_next_join_row(
                             left_storage_id,

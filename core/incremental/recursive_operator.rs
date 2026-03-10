@@ -195,6 +195,7 @@ impl RecursiveOperator {
         self.accumulated_output = Delta::new();
 
         let normalized = self.normalize_delta(base_delta)?;
+
         let mut filtered = self.filter_new_rows(normalized);
         if !self.config.union_all {
             filtered.consolidate();
@@ -230,6 +231,7 @@ impl RecursiveOperator {
         }
 
         let normalized = self.normalize_delta(step_delta)?;
+
         // Consolidate new delta before merging to avoid redundant work
         let mut filtered = self.filter_new_rows(normalized);
         if !self.config.union_all {
@@ -238,7 +240,6 @@ impl RecursiveOperator {
 
         // Check for fixed-point (empty delta after consolidation)
         if filtered.is_empty() {
-            // Fixed-point reached!
             self.state = RecursiveState::Done;
             return Ok(RecursiveStepResult {
                 done: true,

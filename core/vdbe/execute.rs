@@ -9979,13 +9979,15 @@ pub fn op_insert(
                     (key, new_values)
                 };
 
-                if let Some((key, values)) = state.active_op_state.insert().old_record.take() {
+                if let Some((old_key, old_values)) =
+                    state.active_op_state.insert().old_record.take()
+                {
                     for view_name in dependent_views.iter() {
                         let tx_state = program
                             .connection
                             .view_transaction_states
                             .get_or_create(view_name);
-                        tx_state.delete(table_name, key, values.clone());
+                        tx_state.delete(table_name, old_key, old_values.clone());
                     }
                 }
                 for view_name in dependent_views.iter() {

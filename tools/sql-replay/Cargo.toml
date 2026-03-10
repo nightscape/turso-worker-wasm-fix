@@ -1,0 +1,16 @@
+[package]
+name = "turso-sql-replay"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+description = "Replay .sql trace files against Turso with CDC callback support and matview consistency checking"
+
+[[bin]]
+name = "turso-sql-replay"
+path = "src/main.rs"
+
+[dependencies]
+turso = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+anyhow = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
