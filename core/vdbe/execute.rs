@@ -1210,12 +1210,16 @@ pub fn op_open_read(
             ));
             let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
 
-            // Get the view name and look up or create its transaction state
+            // Look up the view's transaction state if it exists.
+            // Don't create one here — creating a spurious entry would cause
+            // apply_view_deltas to process this view with empty deltas during
+            // commit, overwriting any correct output_delta from a prior write.
             let view_name = view_mutex.lock().name().to_string();
             let tx_state = program
                 .connection
                 .view_transaction_states
-                .get_or_create(&view_name);
+                .get(&view_name)
+                .unwrap_or_else(|| std::sync::Arc::new(crate::incremental::view::ViewTransactionState::new()));
 
             // Create materialized view cursor with this view's transaction state
             let mv_cursor = crate::incremental::cursor::MaterializedViewCursor::new(

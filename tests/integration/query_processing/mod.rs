@@ -9,6 +9,7 @@ mod test_ivm_cross_session;
 mod test_ivm_dirty_pages;
 mod test_ivm_join_cursor_corruption;
 mod test_ivm_nested_join;
+mod test_ivm_cdc_update;
 mod test_ivm_selfjoin_where;
 mod test_materialized_subquery;
 mod test_read_path;
