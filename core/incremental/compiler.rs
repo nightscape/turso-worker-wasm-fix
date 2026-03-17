@@ -804,6 +804,16 @@ impl DbspCircuit {
                     let mut delta = delta;
                     delta.consolidate();
 
+                    // Sort: for the same rowid, process deletes (weight < 0) before
+                    // inserts (weight > 0). This is critical for UPDATEs, which produce
+                    // a delete of the old row and an insert of the new row at the same
+                    // rowid. If the insert is processed first, WriteRowView bumps the
+                    // existing weight to 2, then the delete arrives and re-inserts
+                    // with the OLD values at weight 1, reverting the update.
+                    delta.changes.sort_by(|(a_row, a_w), (b_row, b_w)| {
+                        a_row.rowid.cmp(&b_row.rowid).then(a_w.cmp(b_w))
+                    });
+
                     // Create view cursor when entering UpdateView state
                     let view_cursor = Box::new(BTreeCursor::new_table(
                         pager.clone(),
