@@ -1827,15 +1827,14 @@ impl Program {
 
                     // Not a rollback - proceed with processing
                     let schema = self.connection.schema.read();
-                    // Collect materialized views - they should all have storage
-                    let mut views = Vec::new();
+                    // Collect all affected views via BFS from direct changes,
+                    // including transitively dependent views (for cascading updates).
+                    let mut all_views = Vec::new();
                     let mut visited = std::collections::HashSet::new();
 
                     // Start with views that have direct changes from base table modifications
                     let direct_views = self.connection.view_transaction_states.get_view_names();
-
-                    // Use BFS to collect all transitively dependent views in topological order
-                    let mut queue = std::collections::VecDeque::from(direct_views.clone());
+                    let mut queue = std::collections::VecDeque::from(direct_views);
 
                     while let Some(view_name) = queue.pop_front() {
                         if visited.contains(&view_name) {
@@ -1853,7 +1852,7 @@ impl Program {
                             );
 
                             visited.insert(view_name.clone());
-                            views.push(view_name.clone());
+                            all_views.push(view_name.clone());
 
                             // Add views that depend on this view (for cascading updates)
                             for dependent_view in
@@ -1868,6 +1867,41 @@ impl Program {
                                     queue.push_back(dependent_view);
                                 }
                             }
+                        }
+                    }
+
+                    // Topological sort: if view B depends on view A (A is a source
+                    // table in B's definition), A must be processed first. BFS alone
+                    // doesn't guarantee this because direct_views comes from a HashMap.
+                    let mut views = Vec::with_capacity(all_views.len());
+                    let mut remaining: std::collections::HashSet<String> =
+                        all_views.iter().cloned().collect();
+                    while !remaining.is_empty() {
+                        let mut progress = false;
+                        for view_name in all_views.iter() {
+                            if !remaining.contains(view_name) {
+                                continue;
+                            }
+                            let blocked = remaining.iter().any(|other| {
+                                other != view_name
+                                    && schema
+                                        .get_dependent_materialized_views(other)
+                                        .contains(view_name)
+                            });
+                            if !blocked {
+                                views.push(view_name.clone());
+                                remaining.remove(view_name);
+                                progress = true;
+                            }
+                        }
+                        if !progress {
+                            // Circular dependency — append remaining in original order
+                            for view_name in &all_views {
+                                if remaining.contains(view_name) {
+                                    views.push(view_name.clone());
+                                }
+                            }
+                            break;
                         }
                     }
 
