@@ -1219,7 +1219,9 @@ pub fn op_open_read(
                 .connection
                 .view_transaction_states
                 .get(&view_name)
-                .unwrap_or_else(|| std::sync::Arc::new(crate::incremental::view::ViewTransactionState::new()));
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(crate::incremental::view::ViewTransactionState::new())
+                });
 
             // Create materialized view cursor with this view's transaction state
             let mv_cursor = crate::incremental::cursor::MaterializedViewCursor::new(

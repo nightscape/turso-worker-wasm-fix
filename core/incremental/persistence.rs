@@ -205,7 +205,10 @@ impl WriteRow {
                         return_if_io!(cursors
                             .table_cursor
                             .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
-                        *self = WriteRow::Delete { rowid, sought: true };
+                        *self = WriteRow::Delete {
+                            rowid,
+                            sought: true,
+                        };
                     } else {
                         return_if_io!(cursors.table_cursor.delete());
                         *self = WriteRow::DeleteIndex { sought: false };
@@ -326,8 +329,7 @@ impl WriteRow {
                         complete_record.push(Value::from_i64(final_weight as i64));
                         let immutable_record =
                             ImmutableRecord::from_values(&complete_record, complete_record.len())?;
-                        let btree_key =
-                            BTreeKey::new_table_rowid(rowid, Some(&immutable_record));
+                        let btree_key = BTreeKey::new_table_rowid(rowid, Some(&immutable_record));
                         return_if_io!(cursors.table_cursor.insert(&btree_key));
                         *self = WriteRow::Done;
                     }

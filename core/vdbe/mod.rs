@@ -2069,9 +2069,7 @@ impl Program {
                         .expect("view should have transaction state")
                         .get_table_deltas();
 
-                    let has_deltas = table_deltas
-                        .values()
-                        .any(|d| !d.changes.is_empty());
+                    let has_deltas = table_deltas.values().any(|d| !d.changes.is_empty());
 
                     if !has_deltas {
                         state.view_delta_state = ViewDeltaCommitState::Processing {
