@@ -482,17 +482,13 @@ impl Fuzzer {
             // Batch transaction: with some probability, collect multiple DML
             // statements into a BEGIN/COMMIT transaction before executing.
             let is_dml = !stmt.is_ddl && !stmt.is_matview_ddl && !stmt.is_reopen;
-            let should_batch = is_dml
-                && self.config.batch_dml_probability > 0.0
-                && {
-                    let roll: f64 =
-                        self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
-                    roll < self.config.batch_dml_probability
-                };
+            let should_batch = is_dml && self.config.batch_dml_probability > 0.0 && {
+                let roll: f64 = self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
+                roll < self.config.batch_dml_probability
+            };
 
             if should_batch {
-                let batch_size: usize =
-                    2 + (self.rng.borrow_mut().next_u64() as usize % 9); // 2-10
+                let batch_size: usize = 2 + (self.rng.borrow_mut().next_u64() as usize % 9); // 2-10
                 let mut batch_stmts = vec![stmt];
                 for _ in 1..batch_size {
                     let next = generator.generate_with_matviews(&schema, &matview_info)?;
@@ -504,15 +500,16 @@ impl Fuzzer {
 
                 executed_sql.push("BEGIN TRANSACTION".to_string());
                 DifferentialOracle::execute_turso(&self.turso_conn, "BEGIN TRANSACTION");
-                self.sqlite_conn
-                    .execute("BEGIN TRANSACTION", [])
-                    .ok();
+                self.sqlite_conn.execute("BEGIN TRANSACTION", []).ok();
 
                 for batch_stmt in &batch_stmts {
                     DifferentialOracle::execute_turso(&self.turso_conn, &batch_stmt.sql);
                     DifferentialOracle::execute_sqlite(&self.sqlite_conn, &batch_stmt.sql);
                     executed_sql.push(batch_stmt.sql.clone());
                     stats.statements_executed += 1;
+                    if !matview_info.is_empty() {
+                        self.verify_matviews_match(&matview_info, stats, executed_sql)?;
+                    }
                 }
 
                 executed_sql.push("COMMIT".to_string());
@@ -520,10 +517,7 @@ impl Fuzzer {
                 self.sqlite_conn.execute("COMMIT", []).ok();
 
                 if self.config.verbose {
-                    tracing::info!(
-                        "Batch transaction at {i}: {} statements",
-                        batch_stmts.len()
-                    );
+                    tracing::info!("Batch transaction at {i}: {} statements", batch_stmts.len());
                 }
 
                 if !matview_info.is_empty() {
@@ -917,9 +911,7 @@ impl Fuzzer {
             }
             if turso_result != sqlite_result {
                 stats.oracle_failures += 1;
-                executed_sql.push(format!(
-                    "-- MATVIEW VERIFY FAILED: '{name}' data mismatch"
-                ));
+                executed_sql.push(format!("-- MATVIEW VERIFY FAILED: '{name}' data mismatch"));
                 bail!(
                     "Matview data mismatch in '{name}':\n  Turso:  {turso_result:?}\n  SQLite: {sqlite_result:?}"
                 );

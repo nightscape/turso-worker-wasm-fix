@@ -251,7 +251,11 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         },
         mvcc: args.mvcc,
         matview: args.matview,
-        batch_dml_probability: args.batch_probability,
+        batch_dml_probability: if args.matview && args.batch_probability == 0.0 {
+            0.3
+        } else {
+            args.batch_probability
+        },
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);

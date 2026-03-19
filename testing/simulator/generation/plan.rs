@@ -628,14 +628,46 @@ impl CoordinatedMatviewScenario {
             name: blocks.name,
             columns: blocks.columns,
             initial_rows: vec![
-                vec!["100".to_string(), "NULL".to_string(), "'Root_block'".to_string()],
-                vec!["101".to_string(), "100".to_string(), "'Child_A'".to_string()],
-                vec!["102".to_string(), "100".to_string(), "'Child_B'".to_string()],
-                vec!["103".to_string(), "101".to_string(), "'Grandchild_A1'".to_string()],
-                vec!["104".to_string(), "101".to_string(), "'Grandchild_A2'".to_string()],
-                vec!["105".to_string(), "102".to_string(), "'Grandchild_B1'".to_string()],
-                vec!["106".to_string(), "102".to_string(), "'Grandchild_B2'".to_string()],
-                vec!["107".to_string(), "103".to_string(), "'Great_grandchild'".to_string()],
+                vec![
+                    "100".to_string(),
+                    "NULL".to_string(),
+                    "'Root_block'".to_string(),
+                ],
+                vec![
+                    "101".to_string(),
+                    "100".to_string(),
+                    "'Child_A'".to_string(),
+                ],
+                vec![
+                    "102".to_string(),
+                    "100".to_string(),
+                    "'Child_B'".to_string(),
+                ],
+                vec![
+                    "103".to_string(),
+                    "101".to_string(),
+                    "'Grandchild_A1'".to_string(),
+                ],
+                vec![
+                    "104".to_string(),
+                    "101".to_string(),
+                    "'Grandchild_A2'".to_string(),
+                ],
+                vec![
+                    "105".to_string(),
+                    "102".to_string(),
+                    "'Grandchild_B1'".to_string(),
+                ],
+                vec![
+                    "106".to_string(),
+                    "102".to_string(),
+                    "'Grandchild_B2'".to_string(),
+                ],
+                vec![
+                    "107".to_string(),
+                    "103".to_string(),
+                    "'Great_grandchild'".to_string(),
+                ],
             ],
         };
 
@@ -808,11 +840,11 @@ impl CoordinatedMatviewScenario {
     }
 
     fn build_matview_select(mv: &CoordinatedMatview) -> sql_generation::model::query::Select {
+        use sql_generation::model::query::Select;
         use sql_generation::model::query::predicate::Predicate;
         use sql_generation::model::query::select::{
             FromClause, ResultColumn, SelectBody, SelectInner, SelectTable,
         };
-        use sql_generation::model::query::Select;
         use sql_generation::model::table::JoinedTable;
         use turso_parser::ast::Distinctness;
 
@@ -855,10 +887,7 @@ impl CoordinatedMatviewScenario {
                             ResultColumn::Expr(Predicate::qualified_column("b", "content")),
                         ],
                         from: Some(FromClause {
-                            table: SelectTable::Table(
-                                "blocks".to_string(),
-                                Some("b".to_string()),
-                            ),
+                            table: SelectTable::Table("blocks".to_string(), Some("b".to_string())),
                             joins: vec![JoinedTable {
                                 table: "current_focus".to_string(),
                                 alias: Some("cf".to_string()),
@@ -886,10 +915,7 @@ impl CoordinatedMatviewScenario {
                             ResultColumn::Expr(Predicate::qualified_column("b", "parent_id")),
                         ],
                         from: Some(FromClause {
-                            table: SelectTable::Table(
-                                "blocks".to_string(),
-                                Some("b".to_string()),
-                            ),
+                            table: SelectTable::Table("blocks".to_string(), Some("b".to_string())),
                             joins: vec![JoinedTable {
                                 table: "blocks_with_paths".to_string(),
                                 alias: Some("bwp".to_string()),

@@ -278,8 +278,8 @@ impl Profile {
                 transaction_batch_commit_probability: 0.25,
                 ..Default::default()
             },
-            mvcc: false, // MVCC disabled: views not yet supported with MVCC
-            enable_views: true,       // Required for materialized views
+            mvcc: false,        // MVCC disabled: views not yet supported with MVCC
+            enable_views: true, // Required for materialized views
             max_connections: 1, // Single connection to avoid locking issues with BEGIN IMMEDIATE
             cache_size_pages: Some(2000),
             differential_required: true, // Verify matview content matches rusqlite view

@@ -228,10 +228,7 @@ fn try_generate_chained_matview_select<R: rand::Rng + ?Sized>(
     }
 
     let matview = matviews.choose(rng).unwrap();
-    Some(Select::simple(
-        matview.name.clone(),
-        Predicate::true_(),
-    ))
+    Some(Select::simple(matview.name.clone(), Predicate::true_()))
 }
 
 fn random_alter_table<R: rand::Rng + ?Sized>(

@@ -33,7 +33,11 @@ fn test_matview_update_propagates(tmp_db: TempDatabase) -> anyhow::Result<()> {
 
     // Verify base table
     let base = limbo_exec_rows(&conn, "SELECT val FROM block WHERE id = 'b'");
-    assert_eq!(base[0][0], Value::Text("new_b".to_string()), "base table should be updated");
+    assert_eq!(
+        base[0][0],
+        Value::Text("new_b".to_string()),
+        "base table should be updated"
+    );
 
     // Verify matview updated
     let mv = limbo_exec_rows(&conn, "SELECT val FROM mv_block WHERE id = 'b'");
@@ -45,7 +49,10 @@ fn test_matview_update_propagates(tmp_db: TempDatabase) -> anyhow::Result<()> {
 
     // Verify CDC delivered changes
     let changes = cdc_count.load(Ordering::SeqCst);
-    assert!(changes > 0, "CDC should have delivered changes for the UPDATE");
+    assert!(
+        changes > 0,
+        "CDC should have delivered changes for the UPDATE"
+    );
 
     Ok(())
 }

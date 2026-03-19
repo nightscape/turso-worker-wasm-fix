@@ -18,8 +18,8 @@
 //!   cargo run --bin turso-sql-replay -- /tmp/replay.sql --check-after-each
 //!   cargo run --bin turso-sql-replay -- /tmp/replay.sql --minimize
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use turso::RelationChangeEvent;
 
 // ─── Minimizer ───────────────────────────────────────────────────────────────
