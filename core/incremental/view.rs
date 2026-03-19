@@ -526,17 +526,64 @@ impl IncrementalView {
     }
 
     /// Execute the circuit with uncommitted changes to get processed delta
+    /// Returns (delta, is_full_result). When is_full_result is true, the delta
+    /// contains the COMPLETE matview output (not an incremental change), and the
+    /// cursor should use it directly instead of merging with the btree.
     pub fn execute_with_uncommitted(
         &mut self,
         uncommitted: DeltaSet,
         pager: Arc<Pager>,
         execute_state: &mut crate::incremental::compiler::ExecuteState,
-    ) -> crate::Result<crate::types::IOResult<Delta>> {
-        // Initialize execute_state with the input data
+        conn: &crate::sync::Arc<crate::Connection>,
+    ) -> crate::Result<crate::types::IOResult<(Delta, bool)>> {
+        if self.has_recursive_cte {
+            // For recursive CTE matviews, the DBSP incremental circuit can't correctly
+            // compute uncommitted deltas because:
+            // - The recursive output includes computed columns (paths) whose values
+            //   differ between commit-time and read-time computations
+            // - seen_counts/seen_rows use value hashes that don't match across contexts
+            // - This causes either missing rows or massive over-counting
+            //
+            // Instead, evaluate the matview SQL directly on the parent connection
+            // (which sees committed + uncommitted data). Return the full result.
+            let sql = self.select_stmt.to_string();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut delta = super::dbsp::Delta::new();
+            let mut rowid = 1i64;
+            loop {
+                match stmt.step()? {
+                    crate::vdbe::StepResult::Row => {
+                        if let Some(row) = stmt.row() {
+                            let values: Vec<crate::types::Value> =
+                                row.get_values().cloned().collect();
+                            delta.insert(rowid, values);
+                            rowid += 1;
+                        }
+                    }
+                    crate::vdbe::StepResult::Done => break,
+                    crate::vdbe::StepResult::IO => {
+                        let completion = crate::io::Completion::new_yield();
+                        return Ok(crate::types::IOResult::IO(
+                            crate::types::IOCompletions::Single(completion),
+                        ));
+                    }
+                    _ => break,
+                }
+            }
+            return Ok(crate::types::IOResult::Done((delta, true)));
+        }
+
+        // Non-recursive matviews: use DBSP incremental delta computation
         *execute_state = crate::incremental::compiler::ExecuteState::Init {
             input_data: crate::incremental::compiler::InputDeltas::from_delta_set(uncommitted),
         };
-        self.circuit.execute(pager, execute_state)
+        let result = self.circuit.execute(pager, execute_state)?;
+        match result {
+            crate::types::IOResult::Done(delta) => {
+                Ok(crate::types::IOResult::Done((delta, false)))
+            }
+            crate::types::IOResult::IO(io) => Ok(crate::types::IOResult::IO(io)),
+        }
     }
 
     /// Get the root page for this materialized view's btree
@@ -1563,10 +1610,11 @@ impl IncrementalView {
 
                     // No active statement - start reading next table or finish
                     if let Some(table_name) = remaining_tables.pop() {
-                        let read_conn = conn.db.connect()?;
                         let quoted = table_name.replace('"', "\"\"");
                         let query = format!("SELECT *, rowid FROM \"{quoted}\" ORDER BY rowid");
-                        let stmt = read_conn.prepare(&query)?;
+                        // Use the parent connection to see uncommitted writes
+                        // in the current transaction (same fix as ProcessingAllTables).
+                        let stmt = conn.prepare(&query)?;
 
                         self.populate_state = PopulateState::CollectingRecursiveCteData {
                             remaining_tables,

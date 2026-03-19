@@ -48,6 +48,7 @@ pub struct MaterializedViewCursor {
     btree_cursor: Box<dyn CursorTrait>,
     view: Arc<Mutex<IncrementalView>>,
     pager: Arc<Pager>,
+    conn: crate::sync::Arc<crate::Connection>,
 
     // Current changes that are uncommitted
     uncommitted: RowKeyZSet,
@@ -68,6 +69,11 @@ pub struct MaterializedViewCursor {
 
     // State machine for seek operations
     seek_state: SeekState,
+
+    // When true, `uncommitted` contains the COMPLETE matview result (not a delta).
+    // The cursor reads only from `uncommitted`, ignoring the btree.
+    // Used for recursive CTE matviews during uncommitted transaction reads.
+    full_result_mode: bool,
 }
 
 impl MaterializedViewCursor {
@@ -76,17 +82,20 @@ impl MaterializedViewCursor {
         view: Arc<Mutex<IncrementalView>>,
         pager: Arc<Pager>,
         tx_state: Arc<ViewTransactionState>,
+        conn: crate::sync::Arc<crate::Connection>,
     ) -> Result<Self> {
         Ok(Self {
             btree_cursor,
             view,
             pager,
+            conn,
             uncommitted: RowKeyZSet::new(),
             tx_state,
             last_tx_state_len: 0,
             current_row: None,
             execute_state: ExecuteState::Uninitialized,
             seek_state: SeekState::Init,
+            full_result_mode: false,
         })
     }
 
@@ -115,13 +124,16 @@ impl MaterializedViewCursor {
             uncommitted.insert(table_name, delta);
         }
 
-        let processed_delta = return_if_io!(view_guard.execute_with_uncommitted(
-            uncommitted,
-            self.pager.clone(),
-            &mut self.execute_state
-        ));
+        let (processed_delta, is_full_result) =
+            return_if_io!(view_guard.execute_with_uncommitted(
+                uncommitted,
+                self.pager.clone(),
+                &mut self.execute_state,
+                &self.conn,
+            ));
 
         self.uncommitted = RowKeyZSet::from_delta(&processed_delta);
+        self.full_result_mode = is_full_result;
         self.last_tx_state_len = current_len;
         Ok(IOResult::Done(()))
     }
@@ -459,6 +471,7 @@ mod tests {
             view_mutex.clone(),
             pager.clone(),
             tx_state.clone(),
+            conn.clone(),
         )?;
 
         Ok((cursor, tx_state, pager))
@@ -1939,7 +1952,7 @@ mod tests {
             let mock_ptr = mock_cursor_box.as_ref() as *const dyn CursorTrait;
 
             let mut cursor =
-                MaterializedViewCursor::new(mock_cursor_box, view_mutex, pager, tx_state)?;
+                MaterializedViewCursor::new(mock_cursor_box, view_mutex, pager, tx_state, conn)?;
 
             // Use LE so that rowid=1 satisfies the condition (1 <= 5)
             let seek_op = SeekOp::LE { eq_only: false };

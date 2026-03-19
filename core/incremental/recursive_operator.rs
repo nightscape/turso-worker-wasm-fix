@@ -92,7 +92,37 @@ pub struct RecursiveStepResult {
     pub delta_for_delay: Delta,
 }
 
+/// Snapshot of RecursiveOperator state for save/restore around read-only execution.
+pub struct RecursiveOperatorSnapshot {
+    state: RecursiveState,
+    accumulated_output: Delta,
+    seen_rows: HashMap<u64, i64>,
+    seen_counts: HashMap<u64, isize>,
+    union_all_rowids: HashMap<u64, Vec<i64>>,
+    next_rowid: i64,
+}
+
 impl RecursiveOperator {
+    pub fn save_snapshot(&self) -> RecursiveOperatorSnapshot {
+        RecursiveOperatorSnapshot {
+            state: self.state.clone(),
+            accumulated_output: self.accumulated_output.clone(),
+            seen_rows: self.seen_rows.clone(),
+            seen_counts: self.seen_counts.clone(),
+            union_all_rowids: self.union_all_rowids.clone(),
+            next_rowid: self.next_rowid,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snapshot: RecursiveOperatorSnapshot) {
+        self.state = snapshot.state;
+        self.accumulated_output = snapshot.accumulated_output;
+        self.seen_rows = snapshot.seen_rows;
+        self.seen_counts = snapshot.seen_counts;
+        self.union_all_rowids = snapshot.union_all_rowids;
+        self.next_rowid = snapshot.next_rowid;
+    }
+
     pub fn new(operator_id: i64, max_iterations: usize, union_all: bool) -> Self {
         Self {
             operator_id,

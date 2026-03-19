@@ -563,6 +563,44 @@ impl DbspCircuit {
         self.internal_state_root == 0 && self.internal_state_index_root == 0
     }
 
+    /// Save all RecursiveOperator snapshots so execute_with_uncommitted
+    /// can run without corrupting the circuit's persistent state.
+    pub fn save_recursive_snapshots(
+        &self,
+    ) -> Vec<(i64, super::recursive_operator::RecursiveOperatorSnapshot)> {
+        self.nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                if let DbspOperator::Recursive { .. } = &node.operator {
+                    node.executable
+                        .as_any()
+                        .downcast_ref::<RecursiveOperator>()
+                        .map(|op| (id, op.save_snapshot()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Restore RecursiveOperator snapshots after read-only execution.
+    pub fn restore_recursive_snapshots(
+        &mut self,
+        snapshots: Vec<(i64, super::recursive_operator::RecursiveOperatorSnapshot)>,
+    ) {
+        for (id, snapshot) in snapshots {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                if let Some(op) = node
+                    .executable
+                    .as_any_mut()
+                    .downcast_mut::<RecursiveOperator>()
+                {
+                    op.restore_snapshot(snapshot);
+                }
+            }
+        }
+    }
+
     /// Set the root node and update the output schema
     fn set_root(&mut self, root_id: i64, schema: SchemaRef) {
         self.root = Some(root_id);
@@ -1172,16 +1210,18 @@ impl DbspCircuit {
                             // The delay should contain the NEW values from this iteration
                             input_data.insert(delay_key.clone(), step_result.delta_for_delay);
                             // After the first iteration, clear base data from input_data.
-                            // Base input (from source tables) is only needed to compute the first
-                            // recursive step. Subsequent iterations read only the delta produced by
-                            // the previous step (stored under delay_key). Clearing the base part
-                            // avoids keeping unnecessary state across iterations and ensures we only
-                            // feed forward the incremental changes.
+                            // In the commit path, subsequent iterations read from btree stored
+                            // state. Clearing base data avoids keeping unnecessary state.
                             //
-                            // EXCEPTION: In one-shot mode (no btree storage), we must preserve
-                            // base data because JoinOperator has no stored state to read from.
-                            // The base tables (e.g., edges) are needed for every iteration's join.
-                            if iteration == 1 && !self.is_one_shot() {
+                            // EXCEPTIONS — base data must be preserved when:
+                            // (a) One-shot mode: no btree storage, JoinOperator needs base data.
+                            // (b) Execute (non-commit) path: used by MaterializedViewCursor for
+                            //     uncommitted transaction reads. The btree doesn't contain
+                            //     uncommitted data, so the JOIN needs the full delta for every
+                            //     iteration. Per DBSP theory (Budiu et al., VLDB 2023 §5.3),
+                            //     the input stream σ must be available to ALL fixed-point
+                            //     iterations, not just the first.
+                            if iteration == 1 && !self.is_one_shot() && commit_operators {
                                 input_data.clear_base();
                             }
 

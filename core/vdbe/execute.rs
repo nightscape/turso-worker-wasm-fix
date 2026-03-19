@@ -1229,6 +1229,7 @@ pub fn op_open_read(
                 view_mutex.clone(),
                 pager,
                 tx_state,
+                program.connection.clone(),
             )?;
 
             cursors
