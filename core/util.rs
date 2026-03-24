@@ -172,6 +172,7 @@ struct ParseSchemaRowsInner {
     dbsp_state_roots: HashMap<String, i64>,
     dbsp_state_index_roots: HashMap<String, i64>,
     materialized_view_info: HashMap<String, (String, i64)>,
+    deferred_foreign_tables: Vec<(String, String)>,
 }
 
 impl ParseSchemaRowsState {
@@ -187,6 +188,7 @@ impl ParseSchemaRowsState {
                 dbsp_state_roots: HashMap::default(),
                 dbsp_state_index_roots: HashMap::default(),
                 materialized_view_info: HashMap::default(),
+                deferred_foreign_tables: Vec::new(),
             }),
         }
     }
@@ -217,6 +219,7 @@ pub fn parse_schema_rows(
             dbsp_state_roots,
             dbsp_state_index_roots,
             materialized_view_info,
+            deferred_foreign_tables,
         } = inner;
         crate::return_if_io!(rows.run_with_row_callback_nonblock(|row| {
             let ty = row.get::<&str>(0)?;
@@ -237,6 +240,7 @@ pub fn parse_schema_rows(
                 dbsp_state_index_roots,
                 materialized_view_info,
                 resolve_attached_db,
+                deferred_foreign_tables,
             )
         }));
     }
@@ -258,6 +262,11 @@ pub fn parse_schema_rows(
         inner.dbsp_state_roots,
         inner.dbsp_state_index_roots,
     )?;
+
+    // Process deferred foreign tables (servers are now loaded)
+    for (name, sql) in inner.deferred_foreign_tables {
+        schema.populate_foreign_table(&name, &sql, syms)?;
+    }
 
     Ok(IOResult::Done(()))
 }
