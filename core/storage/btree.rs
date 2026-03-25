@@ -11910,6 +11910,7 @@ mod tests {
             ephemeral: false,
             has_rowid: false,
             index_method: None,
+            on_conflict: None,
         };
 
         // Strategy: Insert keys that will cause page splits and overflow cells.

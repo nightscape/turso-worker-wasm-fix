@@ -58,6 +58,14 @@ pub struct SimConfig {
     /// Probability (0.0–1.0) that a DML statement starts a batch transaction
     /// collecting 2–10 DML statements wrapped in BEGIN/COMMIT.
     pub batch_dml_probability: f64,
+    /// Maximum number of statements in a normal batch transaction.
+    pub max_batch_size: usize,
+    /// Probability (0.0–1.0) that a batch is "large" (50–300 stmts).
+    /// Large batches exercise pager page allocation under IVM pressure.
+    pub large_batch_probability: f64,
+    /// Use real file I/O (PlatformIO) instead of in-memory I/O (MemorySimIO).
+    /// Enables pager/freelist code paths that only trigger with actual disk I/O.
+    pub file_io: bool,
 }
 
 impl Default for SimConfig {
@@ -75,6 +83,9 @@ impl Default for SimConfig {
             mvcc: false,
             matview: false,
             batch_dml_probability: 0.0,
+            max_batch_size: 10,
+            large_batch_probability: 0.0,
+            file_io: false,
         }
     }
 }
@@ -181,7 +192,8 @@ pub struct Fuzzer {
     sqlite_conn: rusqlite::Connection,
     turso_db: Arc<Database>,
     /// In-memory IO for the Turso database.
-    io: Arc<MemorySimIO>,
+    io: Arc<dyn turso_core::IO>,
+    sim_io: Option<Arc<MemorySimIO>>,
     /// Directory to save run artifacts
     pub out_dir: PathBuf,
     /// Captures panic hook info (location + backtrace) for the last panic.
@@ -202,8 +214,25 @@ impl Fuzzer {
             std::fs::create_dir_all(&out_dir)?;
         }
 
-        // Create Turso in-memory database using MemorySimIO
-        let io = Arc::new(MemorySimIO::new(config.seed));
+        // Create Turso database — file IO for pager/freelist testing, memory IO otherwise
+        let sim_io: Option<Arc<MemorySimIO>> = if config.file_io {
+            None
+        } else {
+            Some(Arc::new(MemorySimIO::new(config.seed)))
+        };
+        let io: Arc<dyn turso_core::IO> = if config.file_io {
+            let db_path = out_dir.join("test.db");
+            if db_path.exists() {
+                std::fs::remove_file(&db_path)?;
+            }
+            for ext in ["-wal", "-shm"] {
+                let p = out_dir.join(format!("test.db{ext}"));
+                let _ = std::fs::remove_file(&p);
+            }
+            Arc::new(turso_core::PlatformIO::new()?)
+        } else {
+            sim_io.clone().unwrap() as Arc<dyn turso_core::IO>
+        };
         let mut opts = turso_core::DatabaseOpts::new().with_attach(true);
 
         if config.matview {
@@ -254,6 +283,7 @@ impl Fuzzer {
             sqlite_conn,
             turso_db,
             io,
+            sim_io,
             out_dir,
             panic_context: Arc::new(Mutex::new(None)),
         })
@@ -262,8 +292,11 @@ impl Fuzzer {
     /// Persist the in-memory database files to disk.
     ///
     /// Writes `.db`, `.wal`, and `.log` files to the filesystem.
+    /// Only applies when using in-memory IO; file IO already writes to disk.
     pub fn persist_files(&self) -> Result<()> {
-        self.io.persist_files()?;
+        if let Some(sim_io) = &self.sim_io {
+            sim_io.persist_files()?;
+        }
         Ok(())
     }
 
@@ -488,7 +521,19 @@ impl Fuzzer {
             };
 
             if should_batch {
-                let batch_size: usize = 2 + (self.rng.borrow_mut().next_u64() as usize % 9); // 2-10
+                // Decide batch size: with large_batch_probability, generate 50-300 stmts
+                // to exercise pager page allocation under IVM pressure.
+                let is_large = self.config.large_batch_probability > 0.0 && {
+                    let roll: f64 =
+                        self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
+                    roll < self.config.large_batch_probability
+                };
+                let batch_size: usize = if is_large {
+                    50 + (self.rng.borrow_mut().next_u64() as usize % 251) // 50-300
+                } else {
+                    2 + (self.rng.borrow_mut().next_u64() as usize
+                        % (self.config.max_batch_size - 1)) // 2..max_batch_size
+                };
                 let mut batch_stmts = vec![stmt];
                 for _ in 1..batch_size {
                     let next = generator.generate_with_matviews(&schema, &matview_info)?;
@@ -980,6 +1025,9 @@ mod tests {
             mvcc: false,
             matview: false,
             batch_dml_probability: 0.0,
+            max_batch_size: 10,
+            large_batch_probability: 0.0,
+            file_io: false,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());

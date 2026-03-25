@@ -66,6 +66,19 @@ struct Args {
     /// Probability (0.0–1.0) that a DML statement starts a batch transaction (2–10 stmts in BEGIN/COMMIT).
     #[arg(long, default_value_t = 0.0)]
     batch_probability: f64,
+
+    /// Maximum batch size for normal transactions (default: 10).
+    #[arg(long, default_value_t = 10)]
+    max_batch_size: usize,
+
+    /// Probability (0.0–1.0) that a batch is "large" (50–300 stmts). Exercises pager/freelist under IVM pressure.
+    #[arg(long, default_value_t = 0.0)]
+    large_batch_probability: f64,
+
+    /// Use real file I/O instead of in-memory I/O. Enables pager/freelist code paths
+    /// that only trigger with actual disk I/O (re-entrancy, cache eviction, WAL checkpointing).
+    #[arg(long)]
+    file_io: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -256,6 +269,13 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
         } else {
             args.batch_probability
         },
+        max_batch_size: args.max_batch_size,
+        large_batch_probability: if args.matview && args.large_batch_probability == 0.0 {
+            0.1
+        } else {
+            args.large_batch_probability
+        },
+        file_io: args.file_io,
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);

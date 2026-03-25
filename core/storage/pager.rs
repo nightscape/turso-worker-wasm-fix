@@ -5180,7 +5180,18 @@ impl Pager {
                     }
 
                     let first_freelist_trunk_page_id = header.freelist_trunk_page.get();
-                    if first_freelist_trunk_page_id == 0 {
+                    let freelist_count = header.freelist_pages.get();
+                    if first_freelist_trunk_page_id == 0 || freelist_count == 0 {
+                        if first_freelist_trunk_page_id != 0 && freelist_count == 0 {
+                            // Inconsistent header: trunk page set but count is 0.
+                            // Clear the stale trunk pointer to prevent repeated
+                            // entry into the freelist path.
+                            tracing::warn!(
+                                "allocate_page: freelist_trunk_page={} but freelist_pages=0, clearing stale trunk pointer",
+                                first_freelist_trunk_page_id
+                            );
+                            header.freelist_trunk_page = 0u32.into();
+                        }
                         *state = AllocatePageState::AllocateNewPage {
                             current_db_size: new_db_size,
                         };
@@ -5255,7 +5266,8 @@ impl Pager {
                     // Reuse the trunk page itself (even if this is the last trunk).
                     // Update the database's first freelist trunk page to the next trunk page (may be 0 if there are no more trunk pages).
                     header.freelist_trunk_page = next_trunk_page_id.into();
-                    header.freelist_pages = (header.freelist_pages.get() - 1).into();
+                    header.freelist_pages =
+                        header.freelist_pages.get().saturating_sub(1).into();
                     self.add_dirty(trunk_page)?;
                     // zero out the page
                     turso_assert!(
@@ -5331,7 +5343,8 @@ impl Pager {
                         remaining_leaves_count as u32,
                     );
 
-                    header.freelist_pages = (header.freelist_pages.get() - 1).into();
+                    header.freelist_pages =
+                        header.freelist_pages.get().saturating_sub(1).into();
                     // Unpin both pages before returning - caller takes ownership of leaf_page
                     trunk_page.unpin();
                     leaf_page.unpin();
