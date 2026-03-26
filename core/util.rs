@@ -257,6 +257,11 @@ pub fn parse_schema_rows(
         inner.automatic_indices,
         has_mv_store,
     )?;
+    // Process deferred foreign tables before matviews — matviews may reference foreign tables
+    for (name, sql) in deferred_foreign_tables {
+        schema.populate_foreign_table(&name, &sql, syms)?;
+    }
+
     schema.populate_materialized_views(
         inner.materialized_view_info,
         inner.dbsp_state_roots,
