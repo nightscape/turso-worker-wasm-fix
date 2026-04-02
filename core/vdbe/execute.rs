@@ -12693,8 +12693,12 @@ pub fn op_populate_materialized_views(
                 }
             };
 
-            // Reset populate state (needed for REFRESH — after initial CREATE it's already Start)
-            view.reset_populate_state();
+            // Reset populate state only for REFRESH (where state is Done from prior population).
+            // On initial CREATE it's already Start, and during I/O re-entry it's mid-population
+            // — resetting would discard progress and force redundant table re-reads.
+            if view.populate_state_is_done() {
+                view.reset_populate_state();
+            }
             // Now populate it with the cursor for writing
             return_if_io!(view.populate_from_table(&conn, pager, btree_cursor.as_mut()));
         }

@@ -10,6 +10,8 @@ mod test_ivm_cdc_stuck_transaction;
 mod test_ivm_pager_bulk_insert;
 mod test_ivm_cdc_update;
 mod test_ivm_chained_matview_reopen;
+mod test_ivm_dbsp_chain_break;
+mod test_ivm_stale_matview_reopen;
 mod test_ivm_chained_recursive_cte_cdc;
 mod test_ivm_cross_session;
 mod test_ivm_dirty_pages;

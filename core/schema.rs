@@ -1254,6 +1254,38 @@ impl Schema {
         all_views
     }
 
+    /// After a matview is (re)created, re-establish DBSP dependency edges from
+    /// this view to any existing downstream matviews that reference it as a source.
+    /// This handles the case where an upstream matview is DROP+CREATE'd while
+    /// downstream matviews persist from a previous session.
+    fn reconnect_downstream_matview_edges(&mut self, view_name: &str) {
+        let normalized = normalize_ident(view_name);
+        let existing_views: Vec<(String, Vec<String>)> = self
+            .incremental_views
+            .iter()
+            .filter(|(name, _)| **name != normalized)
+            .map(|(name, iv)| {
+                let refs = iv.lock().get_referenced_table_names();
+                (name.clone(), refs)
+            })
+            .collect();
+
+        for (downstream_name, referenced_tables) in existing_views {
+            if referenced_tables
+                .iter()
+                .any(|t| normalize_ident(t) == normalized)
+            {
+                let deps = self
+                    .table_to_materialized_views
+                    .entry(normalized.clone())
+                    .or_default();
+                if !deps.contains(&downstream_name) {
+                    deps.push(downstream_name);
+                }
+            }
+        }
+    }
+
     /// Add a regular (non-materialized) view
     pub fn add_view(&mut self, view: View) -> Result<()> {
         self.check_object_name_conflict(&view.name)?;
@@ -2032,7 +2064,9 @@ impl Schema {
                     &dbsp_state_roots,
                     &dbsp_state_index_roots,
                 ) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.reconnect_downstream_matview_edges(&view_name);
+                    }
                     Err(e) if e.to_string().contains("not found in schema") => {
                         deferred.push((view_name, sql, main_root));
                     }
@@ -2043,11 +2077,41 @@ impl Schema {
         }
 
         if !pending.is_empty() {
-            let names: Vec<&str> = pending.iter().map(|(n, _, _)| n.as_str()).collect();
-            return Err(crate::LimboError::InternalError(format!(
-                "Cannot resolve materialized view dependencies (possible circular dependency): {}",
-                names.join(", ")
-            )));
+            // Distinguish permanently broken views from circular dependencies.
+            // A view is permanently broken if its SQL doesn't reference any other
+            // pending view — no amount of reordering will fix it (e.g., it references
+            // a dropped column or table).
+            let pending_names: HashSet<String> =
+                pending.iter().map(|(n, _, _)| n.clone()).collect();
+            let mut stale = Vec::new();
+            let mut circular = Vec::new();
+            for (view_name, sql, main_root) in pending {
+                let references_pending_view = pending_names
+                    .iter()
+                    .any(|other| *other != view_name && sql.contains(other.as_str()));
+                if references_pending_view {
+                    circular.push((view_name, sql, main_root));
+                } else {
+                    stale.push(view_name);
+                }
+            }
+
+            for view_name in &stale {
+                tracing::warn!(
+                    "Dropping stale materialized view '{}': references non-existent table or column",
+                    view_name
+                );
+                self.incompatible_views.insert(view_name.to_string());
+            }
+
+            if !circular.is_empty() {
+                let names: Vec<&str> =
+                    circular.iter().map(|(n, _, _)| n.as_str()).collect();
+                return Err(crate::LimboError::InternalError(format!(
+                    "Cannot resolve materialized view dependencies (possible circular dependency): {}",
+                    names.join(", ")
+                )));
+            }
         }
 
         Ok(())
