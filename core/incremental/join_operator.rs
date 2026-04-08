@@ -12,6 +12,7 @@ use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey, SeekOp, SeekResult};
 use crate::{return_and_restore_if_io, return_if_io, Result, Value};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JoinType {
@@ -506,34 +507,51 @@ impl JoinOperator {
                     let mut output = Delta::new();
 
                     // Component 3: δR ⋈ δS (left delta join right delta)
+                    // Hash join: build hash table on right delta, probe with left delta.
+                    let mut right_by_key: HashMap<Hash128, Vec<usize>> = HashMap::new();
+                    for (idx, (right_row, _)) in deltas.right.changes.iter().enumerate() {
+                        let right_key =
+                            self.extract_join_key(&right_row.values, &self.right_key_indices);
+                        if right_key.values.iter().any(|v| matches!(v, Value::Null)) {
+                            continue; // NULL never matches in SQL
+                        }
+                        right_by_key
+                            .entry(right_key.cached_hash())
+                            .or_default()
+                            .push(idx);
+                    }
+
                     for (left_row, left_weight) in &deltas.left.changes {
                         let left_key =
                             self.extract_join_key(&left_row.values, &self.left_key_indices);
+                        if left_key.values.iter().any(|v| matches!(v, Value::Null)) {
+                            continue;
+                        }
 
-                        for (right_row, right_weight) in &deltas.right.changes {
-                            let right_key =
-                                self.extract_join_key(&right_row.values, &self.right_key_indices);
+                        if let Some(right_indices) = right_by_key.get(&left_key.cached_hash()) {
+                            for &ri in right_indices {
+                                let (right_row, right_weight) = &deltas.right.changes[ri];
+                                let right_key = self.extract_join_key(
+                                    &right_row.values,
+                                    &self.right_key_indices,
+                                );
 
-                            if Self::sql_keys_equal(&left_key, &right_key) {
+                                // Verify match (hash collision guard)
+                                if !Self::sql_keys_equal(&left_key, &right_key) {
+                                    continue;
+                                }
+
                                 if let Some(tracker) = &self.tracker {
                                     tracker.lock().record_join_lookup();
                                 }
 
-                                // Combine the rows
-                                let mut combined_values = left_row.values.clone();
-                                combined_values.extend(right_row.values.clone());
-
-                                // Create the joined row with a unique rowid
-                                // Use hash of the combined values to ensure uniqueness
-                                // Use hash of combined values as synthetic rowid
-                                let temp_row = HashableRow::new(0, combined_values.clone());
-                                let joined_rowid = temp_row.cached_hash().as_i64();
-                                let joined_row =
-                                    HashableRow::new(joined_rowid, combined_values.clone());
-
-                                // Add to output with combined weight
-                                let combined_weight = left_weight * right_weight;
-                                output.changes.push((joined_row, combined_weight));
+                                JoinEvalState::combine_rows(
+                                    left_row,
+                                    (*left_weight) as i64,
+                                    right_row,
+                                    (*right_weight) as i64,
+                                    &mut output,
+                                );
                             }
                         }
                     }
@@ -688,11 +706,8 @@ impl IncrementalOperator for JoinOperator {
                     }
 
                     let (row, weight) = &deltas.left.changes[*current_idx];
-                    // Extract join key from the left row
                     let join_key = self.extract_join_key(&row.values, &self.left_key_indices);
 
-                    // The index key: (storage_id, zset_id, element_id)
-                    // zset_id is the hash of the join key, element_id is hash of the row
                     let storage_id = self.left_storage_id();
                     let zset_hash = join_key.cached_hash();
                     let element_hash = row.cached_hash();
@@ -702,7 +717,6 @@ impl IncrementalOperator for JoinOperator {
                         element_hash.to_value(),
                     ];
 
-                    // The record values: we'll store the serialized row as a blob
                     let row_blob = serialize_hashable_row(row)?;
                     let record_values = vec![
                         Value::from_i64(self.left_storage_id()),
@@ -711,7 +725,7 @@ impl IncrementalOperator for JoinOperator {
                         Value::Blob(row_blob),
                     ];
 
-                    // Use return_and_restore_if_io to handle I/O properly
+                    let next_idx = *current_idx + 1;
                     return_and_restore_if_io!(
                         &mut self.commit_state,
                         state,
@@ -719,9 +733,9 @@ impl IncrementalOperator for JoinOperator {
                     );
 
                     self.commit_state = JoinCommitState::CommitLeftDelta {
-                        deltas: deltas.clone(),
-                        output: output.clone(),
-                        current_idx: *current_idx + 1,
+                        deltas: std::mem::take(deltas),
+                        output: std::mem::take(output),
+                        current_idx: next_idx,
                         write_row: WriteRow::new(),
                     };
                 }
@@ -732,16 +746,13 @@ impl IncrementalOperator for JoinOperator {
                     ref mut write_row,
                 } => {
                     if *current_idx >= deltas.right.changes.len() {
-                        // Reset to Idle state for next commit
                         self.commit_state = JoinCommitState::Idle;
-                        return Ok(IOResult::Done(output.clone()));
+                        return Ok(IOResult::Done(std::mem::take(output)));
                     }
 
                     let (row, weight) = &deltas.right.changes[*current_idx];
-                    // Extract join key from the right row
                     let join_key = self.extract_join_key(&row.values, &self.right_key_indices);
 
-                    // The index key: (storage_id, zset_id, element_id)
                     let zset_hash = join_key.cached_hash();
                     let element_hash = row.cached_hash();
                     let index_key = vec![
@@ -750,7 +761,6 @@ impl IncrementalOperator for JoinOperator {
                         element_hash.to_value(),
                     ];
 
-                    // The record values: we'll store the serialized row as a blob
                     let row_blob = serialize_hashable_row(row)?;
                     let record_values = vec![
                         Value::from_i64(self.right_storage_id()),
@@ -759,7 +769,7 @@ impl IncrementalOperator for JoinOperator {
                         Value::Blob(row_blob),
                     ];
 
-                    // Use return_and_restore_if_io to handle I/O properly
+                    let next_idx = *current_idx + 1;
                     return_and_restore_if_io!(
                         &mut self.commit_state,
                         state,
@@ -769,7 +779,7 @@ impl IncrementalOperator for JoinOperator {
                     self.commit_state = JoinCommitState::CommitRightDelta {
                         deltas: std::mem::take(deltas),
                         output: std::mem::take(output),
-                        current_idx: *current_idx + 1,
+                        current_idx: next_idx,
                         write_row: WriteRow::new(),
                     };
                 }

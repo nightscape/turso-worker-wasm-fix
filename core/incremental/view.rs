@@ -521,6 +521,10 @@ impl IncrementalView {
     }
 
     /// Reset the populate state so the view can be repopulated (used by REFRESH).
+    pub fn populate_state_is_done(&self) -> bool {
+        matches!(self.populate_state, PopulateState::Done)
+    }
+
     pub fn reset_populate_state(&mut self) {
         self.populate_state = PopulateState::Start;
     }
@@ -1641,7 +1645,9 @@ impl IncrementalView {
                             return Ok(IOResult::Done(()));
                         }
                         IOResult::IO(io) => {
-                            // Save state for resume - circuit stores input internally
+                            // Save state for resume — the circuit stores its commit progress
+                            // internally in self.circuit.commit_state, so it resumes correctly
+                            // even though we pass None for input_map on re-entry.
                             self.populate_state =
                                 PopulateState::ExecutingRecursiveCircuit { input_map: None };
                             return Ok(IOResult::IO(io));
