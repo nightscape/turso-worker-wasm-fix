@@ -529,6 +529,13 @@ impl IncrementalView {
         self.populate_state = PopulateState::Start;
     }
 
+    /// Reset DBSP circuit state after a ROLLBACK so that recursive operator
+    /// state (seen_rows, union_all_rowids, etc.) is rebuilt from the btree on
+    /// the next execution.
+    pub fn reset_circuit_for_rollback(&mut self) {
+        self.circuit.reset_recursive_operators_for_rollback();
+    }
+
     /// Execute the circuit with uncommitted changes to get processed delta
     /// Returns (delta, is_full_result). When is_full_result is true, the delta
     /// contains the COMPLETE matview output (not an incremental change), and the

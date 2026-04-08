@@ -34,3 +34,4 @@ mod test_page1;
 mod test_schema_updated;
 mod test_transactions;
 mod test_type_affinity;
+mod test_update_abort;

@@ -601,6 +601,24 @@ impl DbspCircuit {
         }
     }
 
+    /// Reset all recursive operators so their state will be rebuilt from the
+    /// btree on the next `execute()` or `commit()` call.  Used after ROLLBACK
+    /// to bring the in-memory DBSP state back in sync with the (rolled-back)
+    /// matview btree.
+    pub fn reset_recursive_operators_for_rollback(&mut self) {
+        for node in self.nodes.values_mut() {
+            if let DbspOperator::Recursive { .. } = &node.operator {
+                if let Some(op) = node
+                    .executable
+                    .as_any_mut()
+                    .downcast_mut::<RecursiveOperator>()
+                {
+                    op.reset_for_new_transaction();
+                }
+            }
+        }
+    }
+
     /// Set the root node and update the output schema
     fn set_root(&mut self, root_id: i64, schema: SchemaRef) {
         self.root = Some(root_id);

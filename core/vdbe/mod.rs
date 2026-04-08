@@ -1052,8 +1052,7 @@ impl ProgramState {
         pager: &Arc<Pager>,
         write: bool,
     ) -> Result<IOResult<()>> {
-        let in_explicit_txn = !connection.auto_commit.load(Ordering::SeqCst);
-        if write && in_explicit_txn {
+        if write {
             // Check if MVCC is active - if so, use MVCC savepoints instead of pager savepoints
             if let Some(mv_store) = connection.mv_store().as_ref() {
                 if let Some(tx_id) = connection.get_mv_tx_id() {
