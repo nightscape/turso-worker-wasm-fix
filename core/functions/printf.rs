@@ -1357,6 +1357,9 @@ pub fn exec_printf(values: &[Register]) -> crate::Result<Value> {
         touched = true;
     }
 
+    if !touched {
+        return Ok(Value::Null);
+    }
     Ok(Value::build_text(result))
 }
 
