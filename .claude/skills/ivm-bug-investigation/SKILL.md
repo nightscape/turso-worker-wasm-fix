@@ -30,8 +30,8 @@ When starting an investigation, create tasks with explicit dependencies using `T
 ```
 1. Reproduce (no dependencies)
 2. Write failing test (blocked by: Reproduce)
-3. Fuzzer gap analysis & confirm fuzzer catches bug (blocked by: Write failing test)
-4. Root cause analysis (blocked by: Fuzzer gap analysis)
+3. Fuzzer gap analysis & reproduction — enhance fuzzer and confirm it catches bug (blocked by: Write failing test)
+4. Root cause analysis (blocked by: Fuzzer gap analysis & reproduction)
 5. Implement fix (blocked by: Root cause analysis)
 6. Verify all tests pass with fix (blocked by: Implement fix)
 7. Update memory (blocked by: Verify all tests pass)
@@ -117,7 +117,9 @@ cargo run -p test-runner -- run testing/runner/tests/ivm-chained-matview.sqltest
 
 The test **must fail** at this point. If it passes, the test doesn't capture the bug — go back and refine.
 
-## Task 3: Fuzzer Gap Analysis (blocked by: Write failing test)
+## Task 3: Fuzzer Gap Analysis & Reproduction (blocked by: Write failing test)
+
+**The fuzzer must reproduce 98% of bugs we encounter.** Only in very rare cases where testing a bug would massively complicate the fuzzer to a point where the downsides far outweigh the additional coverage can you skip — and even then, you MUST ask the user for permission. Never skip at your own judgement. You have a bias for trying to get code to work which is a hindrance in the long run where code quality and test coverage pay off far more.
 
 Run the fuzzer against the **broken code** to establish that the fuzzer can catch this bug class. This must happen before the fix — otherwise you can't distinguish "fuzzer passes because fix works" from "fuzzer never generates the right pattern".
 
@@ -134,6 +136,7 @@ Common reasons:
 - The SQL pattern isn't generated (e.g., no counter-style recursive CTEs)
 - Random data doesn't exercise the code path (e.g., no deep tree structures)
 - The oracle comparison doesn't cover the specific failure mode
+- NULL values aren't generated for nullable columns
 
 ### Enhance the fuzzer
 
@@ -145,9 +148,11 @@ To add a new pattern:
 3. Add match arm generating the SQL and output columns
 4. Build and run: `cargo run --bin differential_fuzzer -- --matview -g sql-gen-prop -n 200`
 
-### Confirm fuzzer catches the bug
+### Confirm fuzzer catches the bug on broken code
 
-Run the enhanced fuzzer on the broken code and confirm it detects the bug. The fuzzer may also reveal additional trigger conditions that inform root cause analysis.
+Run the enhanced fuzzer on the **current broken code** and confirm it detects the bug. This is the critical validation step — if the fuzzer doesn't catch the bug before the fix, you have no evidence it will catch regressions after. The fuzzer may also reveal additional trigger conditions that inform root cause analysis.
+
+If the fuzzer does not catch the bug after enhancement, iterate on the enhancement until it does. Do not proceed to RCA until the fuzzer reproduces the bug.
 
 ## Task 4: Root Cause Analysis (blocked by: Fuzzer gap analysis)
 

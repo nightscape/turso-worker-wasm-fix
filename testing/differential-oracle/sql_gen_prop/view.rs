@@ -10,6 +10,17 @@ use proptest::prelude::*;
 use crate::create_table::identifier_excluding;
 use crate::schema::{ColumnDef, DataType, Schema, TableRef};
 
+/// Return a deterministic comparison literal for a given data type.
+/// Used in WHERE filters like `col != literal` or `col < literal`.
+fn comparison_literal(data_type: &DataType) -> &'static str {
+    match data_type {
+        DataType::Integer => "0",
+        DataType::Real => "0.0",
+        DataType::Text => "''",
+        DataType::Blob | DataType::Null => "0",
+    }
+}
+
 /// CREATE VIEW statement.
 #[derive(Debug, Clone)]
 pub struct CreateViewStatement {
@@ -167,6 +178,7 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
             let mut kinds = vec![
                 Just(ViewSelectKind::Star),
                 Just(ViewSelectKind::FilteredColumns),
+                Just(ViewSelectKind::FilteredColumns),
                 Just(ViewSelectKind::Aggregate),
                 Just(ViewSelectKind::RecursiveCounter),
             ];
@@ -190,6 +202,10 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
             let filterable: Vec<String> = table
                 .filterable_columns()
                 .map(|c| c.name.clone())
+                .collect();
+            let filterable_defs: Vec<ColumnDef> = table
+                .filterable_columns()
+                .cloned()
                 .collect();
 
             match kind {
@@ -221,17 +237,38 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                     }
                     let num_cols = cols.len().min(3);
                     let projection = cols[..num_cols].join(", ");
-                    let filter_col = filterable[0].clone();
+                    // Prefer nullable columns for comparison filters (exercises NULL three-valued logic)
+                    let nullable_idx = filterable_defs.iter().position(|c| c.nullable);
+                    let cmp_filter_idx = nullable_idx.unwrap_or(0);
+                    let isnull_filter_idx = 0;
+                    let cmp_filter_col = filterable[cmp_filter_idx].clone();
+                    let cmp_filter_col_def = filterable_defs[cmp_filter_idx].clone();
+                    let isnull_filter_col = filterable[isnull_filter_idx].clone();
                     let output_columns = table_col_defs[..num_cols].to_vec();
-                    Just(CreateViewStatement {
-                        materialized,
-                        if_not_exists,
-                        view_name,
-                        columns: vec![],
-                        select_sql: format!(
-                            "SELECT {projection} FROM {table_name} WHERE {filter_col} IS NOT NULL"
-                        ),
-                        output_columns,
+                    // Generate different WHERE filter styles:
+                    // 0 = IS NOT NULL (original), 1 = != literal, 2 = < literal
+                    (0u32..3).prop_map(move |filter_kind| {
+                        let where_clause = match filter_kind {
+                            1 => {
+                                let literal = comparison_literal(&cmp_filter_col_def.data_type);
+                                format!("{cmp_filter_col} != {literal}")
+                            }
+                            2 => {
+                                let literal = comparison_literal(&cmp_filter_col_def.data_type);
+                                format!("{cmp_filter_col} < {literal}")
+                            }
+                            _ => format!("{isnull_filter_col} IS NOT NULL"),
+                        };
+                        CreateViewStatement {
+                            materialized,
+                            if_not_exists: if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql: format!(
+                                "SELECT {projection} FROM {table_name} WHERE {where_clause}"
+                            ),
+                            output_columns: output_columns.clone(),
+                        }
                     })
                     .boxed()
                 }

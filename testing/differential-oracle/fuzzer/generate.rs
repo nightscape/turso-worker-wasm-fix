@@ -167,8 +167,8 @@ impl PropTestBackend {
             .order_by_allow_integer_positions = false;
 
         if matview {
-            profile.create_materialized_view_weight = 3;
-            profile.drop_materialized_view_weight = 1;
+            profile.create_materialized_view_weight = 8;
+            profile.drop_materialized_view_weight = 2;
             profile.reopen_database_weight = 2;
         }
 
@@ -197,6 +197,7 @@ impl SqlGenerator for PropTestBackend {
             return Ok(GeneratedStatement {
                 sql: "-- REOPEN DATABASE".to_string(),
                 is_ddl: false,
+                mutates_data: false,
                 has_unordered_limit: false,
                 unordered_limit_reason: None,
                 is_matview_ddl: false,

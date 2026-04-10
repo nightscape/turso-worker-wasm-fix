@@ -910,8 +910,19 @@ impl Fuzzer {
             }
         }
 
-        for name in matview_info.keys() {
-            let sql = format!("SELECT * FROM \"{name}\" ORDER BY rowid");
+        for (name, columns) in matview_info.iter() {
+            // Use column positions for ORDER BY instead of rowid, since SQLite views don't have rowid
+            let order_cols: Vec<String> = columns
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("{}", i + 1))
+                .collect();
+            let order_by = if order_cols.is_empty() {
+                String::new()
+            } else {
+                format!(" ORDER BY {}", order_cols.join(", "))
+            };
+            let sql = format!("SELECT * FROM \"{name}\"{order_by}");
             let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &sql);
             let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, &sql);
             // Views may error if their base table was dropped — skip those
@@ -945,8 +956,19 @@ impl Fuzzer {
         stats: &mut SimStats,
         executed_sql: &mut Vec<String>,
     ) -> Result<()> {
-        for name in matview_info.keys() {
-            let sql = format!("SELECT * FROM \"{name}\" ORDER BY rowid");
+        for (name, columns) in matview_info.iter() {
+            // Use column names for ORDER BY instead of rowid, since SQLite views don't have rowid
+            let order_cols: Vec<String> = columns
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("{}", i + 1))
+                .collect();
+            let order_by = if order_cols.is_empty() {
+                String::new()
+            } else {
+                format!(" ORDER BY {}", order_cols.join(", "))
+            };
+            let sql = format!("SELECT * FROM \"{name}\"{order_by}");
             let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, &sql);
             let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, &sql);
             if matches!(sqlite_result, QueryResult::Error(_))
