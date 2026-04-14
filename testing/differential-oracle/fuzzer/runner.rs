@@ -184,6 +184,15 @@ impl SimStats {
     }
 }
 
+/// Tally of empty CDC batches per relation, populated by a registered
+/// `set_change_callback`. IVM should never emit a CDC batch with zero
+/// changes — every fired callback is a real delta or a bug.
+#[derive(Debug, Default)]
+struct CdcEmptyBatchTally {
+    /// relation_name -> count of empty batches observed
+    counts: HashMap<String, usize>,
+}
+
 /// The main simulator.
 pub struct Fuzzer {
     config: SimConfig,
@@ -198,6 +207,9 @@ pub struct Fuzzer {
     pub out_dir: PathBuf,
     /// Captures panic hook info (location + backtrace) for the last panic.
     panic_context: Arc<Mutex<Option<String>>>,
+    /// Tracks empty CDC batches observed since the last reset. Populated by
+    /// the callback registered in `Fuzzer::new` when matview mode is enabled.
+    cdc_empty_batches: Arc<Mutex<CdcEmptyBatchTally>>,
 }
 
 impl RefUnwindSafe for Fuzzer {}
@@ -276,6 +288,20 @@ impl Fuzzer {
                 .context("Failed to enable MVCC mode")?;
         }
 
+        let cdc_empty_batches = Arc::new(Mutex::new(CdcEmptyBatchTally::default()));
+        if config.matview {
+            let tally = Arc::clone(&cdc_empty_batches);
+            turso_conn.set_change_callback(move |event| {
+                if event.changes.is_empty() {
+                    *tally
+                        .lock()
+                        .counts
+                        .entry(event.relation_name.clone())
+                        .or_insert(0) += 1;
+                }
+            });
+        }
+
         Ok(Self {
             config,
             rng: RefCell::new(rng),
@@ -286,6 +312,7 @@ impl Fuzzer {
             sim_io,
             out_dir,
             panic_context: Arc::new(Mutex::new(None)),
+            cdc_empty_batches,
         })
     }
 
@@ -566,6 +593,11 @@ impl Fuzzer {
 
                 if !matview_info.is_empty() {
                     self.verify_matviews_match(&matview_info, stats, executed_sql)?;
+                    self.verify_no_empty_cdc_batches(
+                        stats,
+                        executed_sql,
+                        &format!("batch transaction ending at statement {i}"),
+                    )?;
                 }
 
                 continue;
@@ -635,6 +667,11 @@ impl Fuzzer {
 
             if is_dml && !matview_info.is_empty() {
                 self.verify_matviews_match(&matview_info, stats, executed_sql)?;
+                self.verify_no_empty_cdc_batches(
+                    stats,
+                    executed_sql,
+                    &format!("DML statement {i}: {}", stmt.sql),
+                )?;
             }
 
             if stmt.is_ddl {
@@ -946,6 +983,34 @@ impl Fuzzer {
 
         tracing::info!("Post-reopen verification passed: all tables/matviews match");
         Ok(())
+    }
+
+    /// Drain any empty CDC batches observed since the last call. Empty batches
+    /// signal an IVM bug: the matview output didn't change, but a CDC callback
+    /// still fired. Returns `Err` if any empty batches were seen.
+    fn verify_no_empty_cdc_batches(
+        &self,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+        context: &str,
+    ) -> Result<()> {
+        let drained: HashMap<String, usize> = {
+            let mut tally = self.cdc_empty_batches.lock();
+            std::mem::take(&mut tally.counts)
+        };
+        if drained.is_empty() {
+            return Ok(());
+        }
+        stats.oracle_failures += 1;
+        let detail = drained
+            .iter()
+            .map(|(name, n)| format!("{name}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        executed_sql.push(format!(
+            "-- CDC EMPTY BATCH FAILURE ({context}): {detail}"
+        ));
+        bail!("Empty CDC batches observed ({context}): {detail}");
     }
 
     /// Verify that all matviews have matching data between Turso and SQLite.

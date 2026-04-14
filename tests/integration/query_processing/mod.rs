@@ -13,6 +13,7 @@ mod test_ivm_chained_recursive_cte_cdc;
 mod test_ivm_cross_session;
 mod test_ivm_dbsp_chain_break;
 mod test_ivm_dirty_pages;
+mod test_ivm_empty_cdc_batches;
 mod test_ivm_join_cursor_corruption;
 mod test_ivm_json_set;
 mod test_ivm_nested_join;
