@@ -22,8 +22,11 @@ async fn test_drop_create_upstream_breaks_downstream_chain() -> anyhow::Result<(
 
         conn.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)", ())
             .await?;
-        conn.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY, ref_id INTEGER, name TEXT)", ())
-            .await?;
+        conn.execute(
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY, ref_id INTEGER, name TEXT)",
+            (),
+        )
+        .await?;
 
         conn.execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')", ())
             .await?;
@@ -73,7 +76,8 @@ async fn test_drop_create_upstream_breaks_downstream_chain() -> anyhow::Result<(
 
         // Insert new data into base tables
         conn.execute("INSERT INTO t1 VALUES (3, 'c')", ()).await?;
-        conn.execute("INSERT INTO t2 VALUES (30, 3, 'z')", ()).await?;
+        conn.execute("INSERT INTO t2 VALUES (30, 3, 'z')", ())
+            .await?;
 
         // mv_a should reflect new row
         let mut rows = conn.query("SELECT COUNT(*) FROM mv_a", ()).await?;
@@ -81,9 +85,7 @@ async fn test_drop_create_upstream_breaks_downstream_chain() -> anyhow::Result<(
         assert_eq!(count, 3, "mv_a should have 3 rows after insert");
 
         // mv_b should also reflect new row — the DBSP chain must still work
-        let mut rows = conn
-            .query("SELECT COUNT(*) FROM mv_b", ())
-            .await?;
+        let mut rows = conn.query("SELECT COUNT(*) FROM mv_b", ()).await?;
         let count: i64 = rows.next().await?.unwrap().get(0)?;
         assert_eq!(
             count, 3,
@@ -117,8 +119,7 @@ async fn test_drop_create_upstream_3_level_chain() -> anyhow::Result<()> {
 
         conn.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)", ())
             .await?;
-        conn.execute("INSERT INTO t1 VALUES (1, 'a')", ())
-            .await?;
+        conn.execute("INSERT INTO t1 VALUES (1, 'a')", ()).await?;
 
         conn.execute(
             "CREATE MATERIALIZED VIEW mv_a AS SELECT id, val FROM t1",

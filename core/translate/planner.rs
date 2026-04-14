@@ -1245,8 +1245,7 @@ fn parse_table(
             outer_ref.table,
             Table::FromClauseSubquery(_) | Table::RecursiveCte(_)
         ) {
-            let alias = maybe_alias
-                .map(|a| normalize_ident(a.name().as_str()));
+            let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
             table_references.add_joined_table(JoinedTable {
                 op: Operation::default_scan_for(&outer_ref.table),
                 table: outer_ref.table.clone(),

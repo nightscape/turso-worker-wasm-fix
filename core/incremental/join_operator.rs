@@ -531,10 +531,8 @@ impl JoinOperator {
                         if let Some(right_indices) = right_by_key.get(&left_key.cached_hash()) {
                             for &ri in right_indices {
                                 let (right_row, right_weight) = &deltas.right.changes[ri];
-                                let right_key = self.extract_join_key(
-                                    &right_row.values,
-                                    &self.right_key_indices,
-                                );
+                                let right_key = self
+                                    .extract_join_key(&right_row.values, &self.right_key_indices);
 
                                 // Verify match (hash collision guard)
                                 if !Self::sql_keys_equal(&left_key, &right_key) {

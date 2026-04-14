@@ -5266,8 +5266,7 @@ impl Pager {
                     // Reuse the trunk page itself (even if this is the last trunk).
                     // Update the database's first freelist trunk page to the next trunk page (may be 0 if there are no more trunk pages).
                     header.freelist_trunk_page = next_trunk_page_id.into();
-                    header.freelist_pages =
-                        header.freelist_pages.get().saturating_sub(1).into();
+                    header.freelist_pages = header.freelist_pages.get().saturating_sub(1).into();
                     self.add_dirty(trunk_page)?;
                     // zero out the page
                     turso_assert!(
@@ -5343,8 +5342,7 @@ impl Pager {
                         remaining_leaves_count as u32,
                     );
 
-                    header.freelist_pages =
-                        header.freelist_pages.get().saturating_sub(1).into();
+                    header.freelist_pages = header.freelist_pages.get().saturating_sub(1).into();
                     // Unpin both pages before returning - caller takes ownership of leaf_page
                     trunk_page.unpin();
                     leaf_page.unpin();

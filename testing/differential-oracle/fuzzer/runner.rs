@@ -524,8 +524,7 @@ impl Fuzzer {
                 // Decide batch size: with large_batch_probability, generate 50-300 stmts
                 // to exercise pager page allocation under IVM pressure.
                 let is_large = self.config.large_batch_probability > 0.0 && {
-                    let roll: f64 =
-                        self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
+                    let roll: f64 = self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
                     roll < self.config.large_batch_probability
                 };
                 let batch_size: usize = if is_large {

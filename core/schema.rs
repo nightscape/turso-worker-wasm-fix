@@ -2105,8 +2105,7 @@ impl Schema {
             }
 
             if !circular.is_empty() {
-                let names: Vec<&str> =
-                    circular.iter().map(|(n, _, _)| n.as_str()).collect();
+                let names: Vec<&str> = circular.iter().map(|(n, _, _)| n.as_str()).collect();
                 return Err(crate::LimboError::InternalError(format!(
                     "Cannot resolve materialized view dependencies (possible circular dependency): {}",
                     names.join(", ")

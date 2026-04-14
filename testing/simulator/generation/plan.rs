@@ -3,7 +3,8 @@ use std::{num::NonZeroUsize, vec};
 use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, frequency},
     model::query::{
-        Create, CreateMaterializedView, Insert, transaction::{Begin, Commit},
+        Create, CreateMaterializedView, Insert,
+        transaction::{Begin, Commit},
     },
 };
 

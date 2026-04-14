@@ -265,7 +265,7 @@ impl ReferencedTable {
         let rowid_alias_index = table.get_rowid_alias_column().map(|(idx, _)| idx);
         Self {
             name: table.name.clone(),
-            columns: table.columns.clone(),
+            columns: table.columns().to_vec(),
             has_rowid: table.has_rowid,
             rowid_alias_index,
             is_virtual: false,
@@ -590,9 +590,7 @@ impl IncrementalView {
         };
         let result = self.circuit.execute(pager, execute_state)?;
         match result {
-            crate::types::IOResult::Done(delta) => {
-                Ok(crate::types::IOResult::Done((delta, false)))
-            }
+            crate::types::IOResult::Done(delta) => Ok(crate::types::IOResult::Done((delta, false))),
             crate::types::IOResult::IO(io) => Ok(crate::types::IOResult::IO(io)),
         }
     }
@@ -3076,17 +3074,7 @@ mod shuttle_ivm_tests {
             io,
             ":memory:",
             OpenFlags::default(),
-            DatabaseOpts {
-                enable_views: true,
-                enable_custom_types: false,
-                unsafe_testing: false,
-                enable_load_extension: false,
-                enable_encryption: false,
-                enable_index_method: false,
-                enable_autovacuum: false,
-                enable_attach: false,
-                enable_generated_columns: false,
-            },
+            DatabaseOpts::new().with_views(true),
             None,
         )
         .unwrap()
@@ -3238,17 +3226,7 @@ mod concurrent_ivm_tests {
             io,
             ":memory:",
             OpenFlags::default(),
-            DatabaseOpts {
-                enable_views: true,
-                enable_custom_types: false,
-                unsafe_testing: false,
-                enable_load_extension: false,
-                enable_encryption: false,
-                enable_index_method: false,
-                enable_autovacuum: false,
-                enable_attach: false,
-                enable_generated_columns: false,
-            },
+            DatabaseOpts::new().with_views(true),
             None,
         )
         .unwrap()

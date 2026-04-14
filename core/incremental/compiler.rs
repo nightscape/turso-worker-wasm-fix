@@ -3379,33 +3379,28 @@ mod tests {
 
             // Add edges table for recursive CTE tests (transitive closure)
             let edges_columns = vec![
-                    SchemaColumn::new_default_integer(
-                        Some("src".to_string()),
-                        "INTEGER".to_string(),
-                        None,
-                    ),
-                    SchemaColumn::new_default_integer(
-                        Some("dst".to_string()),
-                        "INTEGER".to_string(),
-                        None,
-                    ),
-                ];
-            let edges_logical_to_physical_map = BTreeTable::build_logical_to_physical_map(&edges_columns);
-            let edges_table = BTreeTable {
-                name: "edges".to_string(),
-                root_page: 9,
-                primary_key_columns: vec![],
-                columns: edges_columns,
-                has_rowid: true,
-                is_strict: false,
-                has_autoincrement: false,
-                unique_sets: vec![],
-                foreign_keys: vec![],
-                check_constraints: vec![],
-                rowid_alias_conflict_clause: None,
-                has_virtual_columns: false,
-                logical_to_physical_map: edges_logical_to_physical_map,
-            };
+                SchemaColumn::new_default_integer(
+                    Some("src".to_string()),
+                    "INTEGER".to_string(),
+                    None,
+                ),
+                SchemaColumn::new_default_integer(
+                    Some("dst".to_string()),
+                    "INTEGER".to_string(),
+                    None,
+                ),
+            ];
+            let edges_table = BTreeTable::new(
+                9,
+                "edges".to_string(),
+                vec![],
+                edges_columns,
+                BTreeCharacteristics::HAS_ROWID,
+                vec![],
+                vec![],
+                vec![],
+                None,
+            );
             schema
                 .add_btree_table(Arc::new(edges_table))
                 .expect("Test setup: failed to add edges table");

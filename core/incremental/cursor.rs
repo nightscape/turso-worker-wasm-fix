@@ -124,13 +124,12 @@ impl MaterializedViewCursor {
             uncommitted.insert(table_name, delta);
         }
 
-        let (processed_delta, is_full_result) =
-            return_if_io!(view_guard.execute_with_uncommitted(
-                uncommitted,
-                self.pager.clone(),
-                &mut self.execute_state,
-                &self.conn,
-            ));
+        let (processed_delta, is_full_result) = return_if_io!(view_guard.execute_with_uncommitted(
+            uncommitted,
+            self.pager.clone(),
+            &mut self.execute_state,
+            &self.conn,
+        ));
 
         self.uncommitted = RowKeyZSet::from_delta(&processed_delta);
         self.full_result_mode = is_full_result;

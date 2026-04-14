@@ -62,7 +62,9 @@ fn random_update<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationC
 
 fn random_drop<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
     assert!(!conn_ctx.tables().is_empty());
-    Query::DropTable(sql_generation::model::query::DropTable::arbitrary(rng, conn_ctx))
+    Query::DropTable(sql_generation::model::query::DropTable::arbitrary(
+        rng, conn_ctx,
+    ))
 }
 
 fn random_create_index<R: rand::Rng + ?Sized>(

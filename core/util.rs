@@ -1892,7 +1892,8 @@ pub fn extract_view_columns(
                         for join in &from.joins {
                             if let ast::SelectTable::Table(qn, alias, _) = join.table.as_ref() {
                                 let tname = normalize_ident(qn.name.as_str());
-                                let talias = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
+                                let talias =
+                                    alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
                                 ft.push((tname, talias));
                             }
                         }

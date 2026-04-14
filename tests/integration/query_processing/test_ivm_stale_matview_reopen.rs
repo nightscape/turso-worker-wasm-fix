@@ -96,11 +96,8 @@ async fn test_stale_matview_dropped_table_reopen() -> anyhow::Result<()> {
             .await?;
         let conn = db.connect()?;
 
-        conn.execute(
-            "CREATE TABLE source (id INTEGER PRIMARY KEY, val TEXT)",
-            (),
-        )
-        .await?;
+        conn.execute("CREATE TABLE source (id INTEGER PRIMARY KEY, val TEXT)", ())
+            .await?;
         conn.execute("INSERT INTO source VALUES (1, 'x')", ())
             .await?;
 
@@ -161,11 +158,8 @@ async fn test_valid_chained_matview_still_works() -> anyhow::Result<()> {
         conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", ())
             .await?;
 
-        conn.execute(
-            "CREATE MATERIALIZED VIEW mv_a AS SELECT id, v FROM t",
-            (),
-        )
-        .await?;
+        conn.execute("CREATE MATERIALIZED VIEW mv_a AS SELECT id, v FROM t", ())
+            .await?;
         conn.execute(
             "CREATE MATERIALIZED VIEW mv_b AS SELECT id, v FROM mv_a WHERE id > 0",
             (),

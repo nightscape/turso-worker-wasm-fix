@@ -8,7 +8,9 @@ use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_vector_size, walk_expr, translate_expr, BindingBehavior, WalkControl, };
+    bind_and_rewrite_expr, expr_vector_size, translate_expr, walk_expr, BindingBehavior,
+    WalkControl,
+};
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::logical::DEFAULT_RECURSIVE_MAX_ITERATIONS;
 use crate::translate::optimizer::optimize_plan;

@@ -22,8 +22,13 @@ fn test_update_abort_unique_constraint(tmp_db: TempDatabase) -> anyhow::Result<(
     assert_eq!(rows.len(), 3, "Should still have 3 rows");
     assert_eq!(rows[0][0], Value::Text("a".to_string()));
     assert_eq!(rows[0][1], Value::Integer(1));
-    assert_eq!(rows[0][2], Value::Text("original_a".to_string()),
-        "Row 'a' should be unchanged after ABORT, but val={:?} data={:?}", rows[0][1], rows[0][2]);
+    assert_eq!(
+        rows[0][2],
+        Value::Text("original_a".to_string()),
+        "Row 'a' should be unchanged after ABORT, but val={:?} data={:?}",
+        rows[0][1],
+        rows[0][2]
+    );
 
     Ok(())
 }
@@ -47,8 +52,12 @@ fn test_update_abort_unique_in_explicit_tx(tmp_db: TempDatabase) -> anyhow::Resu
     let rows = limbo_exec_rows(&conn, "SELECT pk, val, data FROM t2 ORDER BY pk");
     assert_eq!(rows.len(), 3, "Should still have 3 rows");
     assert_eq!(rows[0][0], Value::Text("a".to_string()));
-    assert_eq!(rows[0][1], Value::Integer(1),
-        "Row 'a' should be unchanged after ABORT in explicit tx, but val={:?}", rows[0][1]);
+    assert_eq!(
+        rows[0][1],
+        Value::Integer(1),
+        "Row 'a' should be unchanged after ABORT in explicit tx, but val={:?}",
+        rows[0][1]
+    );
 
     Ok(())
 }

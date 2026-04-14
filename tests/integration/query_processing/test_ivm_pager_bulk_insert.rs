@@ -104,10 +104,7 @@ fn test_bulk_insert_with_matview_no_pager_panic(tmp_db: TempDatabase) -> anyhow:
     conn.execute("COMMIT")?;
 
     // Verify matview has the data
-    let rows = crate::common::limbo_exec_rows(
-        &conn,
-        "SELECT COUNT(*) FROM events_view",
-    );
+    let rows = crate::common::limbo_exec_rows(&conn, "SELECT COUNT(*) FROM events_view");
     let count = match &rows[0][0] {
         rusqlite::types::Value::Integer(n) => *n,
         _ => 0,
@@ -131,21 +128,23 @@ fn test_bulk_insert_with_matview_no_pager_panic(tmp_db: TempDatabase) -> anyhow:
     }
     conn.execute("COMMIT")?;
 
-    let rows = crate::common::limbo_exec_rows(
-        &conn,
-        "SELECT COUNT(*) FROM events_view",
-    );
+    let rows = crate::common::limbo_exec_rows(&conn, "SELECT COUNT(*) FROM events_view");
     let count = match &rows[0][0] {
         rusqlite::types::Value::Integer(n) => *n,
         _ => 0,
     };
-    assert_eq!(count, 600, "matview should have all 600 rows after second batch");
+    assert_eq!(
+        count, 600,
+        "matview should have all 600 rows after second batch"
+    );
 
     Ok(())
 }
 
 #[turso_macros::test(views)]
-fn test_bulk_insert_with_recursive_matview_no_pager_panic(tmp_db: TempDatabase) -> anyhow::Result<()> {
+fn test_bulk_insert_with_recursive_matview_no_pager_panic(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
 
     conn.execute(
@@ -176,10 +175,7 @@ fn test_bulk_insert_with_recursive_matview_no_pager_panic(tmp_db: TempDatabase) 
     }
     conn.execute("COMMIT")?;
 
-    let rows = crate::common::limbo_exec_rows(
-        &conn,
-        "SELECT COUNT(*) FROM block_tree",
-    );
+    let rows = crate::common::limbo_exec_rows(&conn, "SELECT COUNT(*) FROM block_tree");
     let count = match &rows[0][0] {
         rusqlite::types::Value::Integer(n) => *n,
         _ => 0,

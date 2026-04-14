@@ -40,7 +40,9 @@ fn test_cdc_properties_update_projection_matters(tmp_db: TempDatabase) -> anyhow
     conn.execute("CREATE MATERIALIZED VIEW mv_no_props AS SELECT id, parent_id, content, _change_origin FROM block")?;
 
     // Matview WITH properties (MUST get CDC for properties UPDATE)
-    conn.execute("CREATE MATERIALIZED VIEW mv_with_props AS SELECT id, content, properties FROM block")?;
+    conn.execute(
+        "CREATE MATERIALIZED VIEW mv_with_props AS SELECT id, content, properties FROM block",
+    )?;
 
     // Matview using json_extract on properties (like holon's watch_view)
     conn.execute("CREATE MATERIALIZED VIEW mv_json_props AS SELECT id, content, json_extract(properties, '$.task_state') as task_state FROM block")?;
@@ -170,7 +172,10 @@ fn test_cdc_holon_focus_tree_matview(tmp_db: TempDatabase) -> anyhow::Result<()>
         Value::Integer(n) => *n,
         _ => 0,
     };
-    assert!(row_count > 0, "watch_view should have rows after inserting block data");
+    assert!(
+        row_count > 0,
+        "watch_view should have rows after inserting block data"
+    );
 
     // Track CDC
     let cdc_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));

@@ -65,12 +65,8 @@ fn test_autocommit_populates_rcte_matview(tmp_db: TempDatabase) -> anyhow::Resul
     setup_schema(&conn)?;
     create_recursive_matview(&conn, "block_with_path")?;
 
-    conn.execute(
-        "INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')",
-    )?;
-    conn.execute(
-        "INSERT INTO block (id, parent_id, content) VALUES ('child', 'root', 'Child')",
-    )?;
+    conn.execute("INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')")?;
+    conn.execute("INSERT INTO block (id, parent_id, content) VALUES ('child', 'root', 'Child')")?;
 
     assert_eq!(count_matview(&conn, "block_with_path"), 2);
     Ok(())
@@ -83,9 +79,7 @@ fn test_simple_matview_inside_tx_sees_uncommitted(tmp_db: TempDatabase) -> anyho
     setup_schema(&conn)?;
 
     conn.execute("BEGIN")?;
-    conn.execute(
-        "INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')",
-    )?;
+    conn.execute("INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')")?;
 
     // Create a fresh simple matview inside the transaction — should see uncommitted data
     conn.execute("CREATE MATERIALIZED VIEW mv_simple AS SELECT * FROM block")?;
@@ -106,9 +100,7 @@ fn test_rcte_matview_inside_tx_sees_uncommitted(tmp_db: TempDatabase) -> anyhow:
     setup_schema(&conn)?;
 
     conn.execute("BEGIN")?;
-    conn.execute(
-        "INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')",
-    )?;
+    conn.execute("INSERT INTO block (id, parent_id, content) VALUES ('root', 'doc:x', 'Root')")?;
 
     // Verify the data is visible on this connection
     let base = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM block");
@@ -153,7 +145,10 @@ fn test_ivm_vs_fresh_rcte_consistency_in_tx(tmp_db: TempDatabase) -> anyhow::Res
 
     // IVM-maintained matview should have 2 rows (root + child via recursion)
     let ivm_count = count_matview(&conn, "block_with_path");
-    assert_eq!(ivm_count, 2, "IVM-maintained matview should have 2 rows inside transaction");
+    assert_eq!(
+        ivm_count, 2,
+        "IVM-maintained matview should have 2 rows inside transaction"
+    );
 
     // Create a fresh matview with the same SQL
     create_recursive_matview(&conn, "_check_bwp")?;
@@ -287,7 +282,9 @@ fn setup_holon_schema(conn: &Arc<turso_core::Connection>) -> anyhow::Result<()> 
     conn.execute("CREATE MATERIALIZED VIEW events_view AS SELECT * FROM events WHERE event_type LIKE 'block.%'")?;
 
     // Navigation seed
-    conn.execute("INSERT INTO navigation_history (region, block_id) VALUES ('main', 'block:root-layout')")?;
+    conn.execute(
+        "INSERT INTO navigation_history (region, block_id) VALUES ('main', 'block:root-layout')",
+    )?;
     conn.execute("INSERT INTO navigation_cursor VALUES ('main', 1)")?;
 
     Ok(())
@@ -316,28 +313,44 @@ fn test_tx_depth2_child_not_dropped(tmp_db: TempDatabase) -> anyhow::Result<()> 
         "INSERT OR REPLACE INTO block (id, parent_id, document_id, content, content_type, properties, created_at, updated_at)
          VALUES ('block:root-layout', 'doc:test', 'doc:test', 'Holon Layout', 'text', '{\"ID\":\"root-layout\",\"sequence\":0}', 1000, 1000)",
     )?;
-    assert_eq!(count_matview(&conn, "block_with_path"), 1, "after INSERT 1: root");
+    assert_eq!(
+        count_matview(&conn, "block_with_path"),
+        1,
+        "after INSERT 1: root"
+    );
 
     // 2: source child of root (depth 1)
     conn.execute(
         "INSERT OR REPLACE INTO block (id, parent_id, document_id, content, content_type, source_language, properties, created_at, updated_at)
          VALUES ('block:root::src::0', 'block:root-layout', 'doc:test', 'MATCH query', 'source', 'holon_gql', '{\"ID\":\"root::src::0\",\"sequence\":1}', 1000, 1000)",
     )?;
-    assert_eq!(count_matview(&conn, "block_with_path"), 2, "after INSERT 2: src child");
+    assert_eq!(
+        count_matview(&conn, "block_with_path"),
+        2,
+        "after INSERT 2: src child"
+    );
 
     // 3: render child of root (depth 1)
     conn.execute(
         "INSERT OR REPLACE INTO block (id, parent_id, document_id, content, content_type, source_language, properties, created_at, updated_at)
          VALUES ('block:root::render::0', 'block:root-layout', 'doc:test', 'columns()', 'source', 'render', '{\"sequence\":2,\"ID\":\"root::render::0\"}', 1000, 1000)",
     )?;
-    assert_eq!(count_matview(&conn, "block_with_path"), 3, "after INSERT 3: render child");
+    assert_eq!(
+        count_matview(&conn, "block_with_path"),
+        3,
+        "after INSERT 3: render child"
+    );
 
     // 4: text child of root (depth 1) — parent of the depth-2 block
     conn.execute(
         "INSERT OR REPLACE INTO block (id, parent_id, document_id, content, content_type, properties, created_at, updated_at)
          VALUES ('block:e7fcc60b', 'block:root-layout', 'doc:test', 'Left Sidebar', 'text', '{\"ID\":\"e7fcc60b\",\"sequence\":3,\"collapse_to\":\"drawer\"}', 1000, 1000)",
     )?;
-    assert_eq!(count_matview(&conn, "block_with_path"), 4, "after INSERT 4: left-sidebar");
+    assert_eq!(
+        count_matview(&conn, "block_with_path"),
+        4,
+        "after INSERT 4: left-sidebar"
+    );
 
     // 5: DEPTH-2 child (child of #4) — this is the potentially missing row
     conn.execute(
