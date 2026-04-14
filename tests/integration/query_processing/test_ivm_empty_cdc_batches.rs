@@ -21,9 +21,7 @@ struct CdcStats {
     empty_batches: usize,
 }
 
-fn install_callback(
-    conn: &Arc<turso_core::Connection>,
-) -> Arc<Mutex<HashMap<String, CdcStats>>> {
+fn install_callback(conn: &Arc<turso_core::Connection>) -> Arc<Mutex<HashMap<String, CdcStats>>> {
     let stats: Arc<Mutex<HashMap<String, CdcStats>>> = Arc::new(Mutex::new(HashMap::new()));
     let stats_clone = stats.clone();
     conn.set_change_callback(move |event| {
@@ -109,9 +107,7 @@ fn test_no_empty_cdc_for_unrelated_insert(tmp_db: TempDatabase) -> anyhow::Resul
     // Trigger: insert a block whose parent_id does NOT match the focused doc.
     // This row is invisible to focus_roots' UNION ALL — both branches require
     // a match against current_focus.block_id ('doc1').
-    conn.execute(
-        "INSERT INTO block VALUES ('orphan', 'unrelated_parent', 'Orphan', 'text')",
-    )?;
+    conn.execute("INSERT INTO block VALUES ('orphan', 'unrelated_parent', 'Orphan', 'text')")?;
 
     let s = stats.lock().unwrap();
     let fr = s.get("focus_roots").cloned().unwrap_or_default();

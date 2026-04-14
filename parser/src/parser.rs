@@ -4974,9 +4974,8 @@ impl<'a> Parser<'a> {
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_DROP);
-        let tok = peek_expect!(
-            self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_TYPE, TK_ID, TK_SERVER
-        );
+        let tok =
+            peek_expect!(self, TK_TABLE, TK_INDEX, TK_TRIGGER, TK_VIEW, TK_TYPE, TK_ID, TK_SERVER);
 
         match tok.token_type {
             TK_SERVER => {

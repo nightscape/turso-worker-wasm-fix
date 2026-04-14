@@ -84,3 +84,4 @@ bindings/python/implementation-test/
 dhat-heap.json
 # Auto Claude data directory
 .auto-claude/
+.code-graph/

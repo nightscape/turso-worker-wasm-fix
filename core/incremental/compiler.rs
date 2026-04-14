@@ -860,14 +860,29 @@ impl DbspCircuit {
                     let mut delta = delta;
                     delta.consolidate();
 
-                    // Sort: for the same rowid, process deletes (weight < 0) before
-                    // inserts (weight > 0). This is critical for UPDATEs, which produce
-                    // a delete of the old row and an insert of the new row at the same
-                    // rowid. If the insert is processed first, WriteRowView bumps the
-                    // existing weight to 2, then the delete arrives and re-inserts
-                    // with the OLD values at weight 1, reverting the update.
+                    // Sort: deletes (weight < 0) before inserts (weight > 0),
+                    // breaking ties by rowid. Two callers depend on this:
+                    //
+                    //   1. WriteRowView. Same-rowid UPDATEs produce a delete of
+                    //      the old row and an insert of the new row at the same
+                    //      rowid. Insert-first would bump the existing weight to
+                    //      2; the delete then re-inserts with OLD values at
+                    //      weight 1, reverting the update.
+                    //
+                    //   2. CDC consumers. Recursive UNION ALL matviews emit the
+                    //      retraction of an old projected row and the insertion
+                    //      of the new one with DIFFERENT rowids (the recursive
+                    //      operator pops the existing rowid for the delete and
+                    //      assigns a fresh `next_rowid` for the insert). Sorting
+                    //      by rowid first leaks Insert-then-Delete to the change
+                    //      callback whenever the fresh rowid happens to be lower
+                    //      than the popped one — which order-aware coalescers
+                    //      (DELETE→INSERT folds to UPDATE; INSERT→DELETE folds to
+                    //      no-op) silently misinterpret as a transient row,
+                    //      dropping the user's edit. Weight-first ordering puts
+                    //      every retraction before every insertion in the batch.
                     delta.changes.sort_by(|(a_row, a_w), (b_row, b_w)| {
-                        a_row.rowid.cmp(&b_row.rowid).then(a_w.cmp(b_w))
+                        a_w.cmp(b_w).then(a_row.rowid.cmp(&b_row.rowid))
                     });
 
                     // Create view cursor when entering UpdateView state
@@ -7107,6 +7122,92 @@ mod tests {
             result.changes.len() >= 3,
             "Expected at least base case (3 edges), got {}",
             result.changes.len()
+        );
+    }
+
+    /// Reproduces the Holon split_block staleness bug: an UPDATE on a base
+    /// table that changes only a column NOT used in the CTE's intermediate
+    /// projection must still emit both retraction and insertion.
+    ///
+    /// Uses the `users` table from `test_schema!` (id, name, age).
+    /// The CTE projects only `id`, stripping `name` (analogous to
+    /// `content` in Holon).  The outer select restores `name` via a
+    /// self-join.
+    #[test]
+    fn test_recursive_cte_update_preserves_retraction_and_insertion() {
+        let sql = r#"
+            WITH RECURSIVE cte AS (
+                SELECT id FROM users
+                UNION ALL
+                SELECT u.id FROM cte JOIN users u ON u.age = cte.id
+            )
+            SELECT u.* FROM users u JOIN cte ON cte.id = u.id
+        "#;
+
+        let (mut circuit, pager) = compile_sql!(sql);
+
+        // Seed: users table has (id, name, age). Seed with two rows.
+        let mut seed = Delta::new();
+        seed.insert(
+            1,
+            vec![
+                Value::from_i64(1),
+                Value::from_text("old content"),
+                Value::from_i64(2),
+            ],
+        );
+        seed.insert(
+            2,
+            vec![
+                Value::from_i64(2),
+                Value::from_text("parent row"),
+                Value::from_i64(0),
+            ],
+        );
+
+        let mut inputs = HashMap::default();
+        inputs.insert("users".to_string(), seed);
+        let _ = test_execute(&mut circuit, inputs, pager.clone()).unwrap();
+
+        // UPDATE: only `name` changes (column not in CTE projection).
+        // Old row has name="old content", new row has name="new content".
+        let mut update_delta = Delta::new();
+        update_delta.delete(
+            1,
+            vec![
+                Value::from_i64(1),
+                Value::from_text("old content"),
+                Value::from_i64(2),
+            ],
+        );
+        update_delta.insert(
+            3,
+            vec![
+                Value::from_i64(1),
+                Value::from_text("new content"),
+                Value::from_i64(2),
+            ],
+        );
+
+        let mut update_inputs = HashMap::default();
+        update_inputs.insert("users".to_string(), update_delta);
+        let result = test_execute(&mut circuit, update_inputs, pager).unwrap();
+
+        let has_retraction = result.changes.iter().any(|(row, w)| {
+            *w == -1
+                && row.values.get(1).and_then(|v| v.to_text()).as_deref() == Some("old content")
+        });
+        let has_insertion = result.changes.iter().any(|(row, w)| {
+            *w == 1 && row.values.get(1).and_then(|v| v.to_text()).as_deref() == Some("new content")
+        });
+
+        assert!(
+            has_retraction,
+            "BUG: UPDATE must emit retraction of old content (name='old content')"
+        );
+        assert!(
+            has_insertion,
+            "BUG: UPDATE must emit insertion of new content (name='new content')"
         );
     }
 }

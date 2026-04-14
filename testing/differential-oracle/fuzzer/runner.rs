@@ -1007,9 +1007,7 @@ impl Fuzzer {
             .map(|(name, n)| format!("{name}={n}"))
             .collect::<Vec<_>>()
             .join(", ");
-        executed_sql.push(format!(
-            "-- CDC EMPTY BATCH FAILURE ({context}): {detail}"
-        ));
+        executed_sql.push(format!("-- CDC EMPTY BATCH FAILURE ({context}): {detail}"));
         bail!("Empty CDC batches observed ({context}): {detail}");
     }
 

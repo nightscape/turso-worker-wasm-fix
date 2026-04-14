@@ -315,30 +315,56 @@ impl RecursiveOperator {
             // Without this, incremental updates (UPDATE/DELETE) would create new btree
             // entries with negative weights instead of canceling existing ones.
             //
-            // CONSOLIDATION: When multiple rows in a parent/child relationship are
-            // updated in the same transaction, the incremental join produces duplicate
-            // deltas for the same logical value (e.g., both the parent and child update
-            // cascade through intermediate recursive path nodes). We must consolidate
-            // by value BEFORE assigning rowids — otherwise the duplicate deletes get
-            // fresh rowids that don't match any btree entry, creating negative weights.
-            let mut by_value: HashMap<u64, (Vec<Value>, isize)> = HashMap::new();
-            for (row, weight) in delta.changes {
-                let value_hash = Hash128::hash_values(&row.values).as_u64();
-                by_value
-                    .entry(value_hash)
-                    .and_modify(|(_, w)| *w += weight)
-                    .or_insert((row.values, weight));
+            // BASE CASE vs RECURSIVE STEP:
+            //
+            // At the base case (Init state), entries arrive directly from
+            // the base table delta via the InputOperator. A -1/+1 pair at
+            // the same input rowid represents a real base-table UPDATE
+            // whose projected values happen to be identical (the changed
+            // column isn't in the CTE projection).  These MUST survive to
+            // the outer projection layer, which restores the
+            // differentiating columns via the final JOIN+SELECT.
+            //
+            // At the recursive step (Iterating state), entries arrive from
+            // the JoinOperator's three-way join (δL⋈R + L⋈δR + δL⋈δR).
+            // This can emit the same logical row from different algebra
+            // terms as a +1/-1 pair with the SAME input rowid.
+            // Per-input-rowid consolidation cancels these formula
+            // duplicates.  A genuine propagated update has its -1 and +1
+            // entries at DIFFERENT input rowids (L_prev vs δL), so the
+            // grouping leaves them untouched.
+            let is_base_case = matches!(self.state, RecursiveState::Init);
+
+            let consolidated: Vec<(i64, Vec<Value>, isize)>;
+            if is_base_case {
+                consolidated = delta
+                    .changes
+                    .into_iter()
+                    .map(|(r, w)| (r.rowid, r.values, w))
+                    .collect();
+            } else {
+                let mut by_key: HashMap<(i64, u64), (Vec<Value>, isize)> = HashMap::new();
+                for (row, weight) in delta.changes {
+                    let vh = Hash128::hash_values(&row.values).as_u64();
+                    by_key
+                        .entry((row.rowid, vh))
+                        .and_modify(|(_, w)| *w += weight)
+                        .or_insert((row.values, weight));
+                }
+                consolidated = by_key
+                    .into_iter()
+                    .filter(|(_, (_, w))| *w != 0)
+                    .map(|((rowid, _), (values, weight))| (rowid, values, weight))
+                    .collect();
             }
 
             let mut output = Delta::new();
-            for (value_hash, (values, net_weight)) in by_value {
-                if net_weight == 0 {
-                    continue;
-                }
-                if net_weight > 0 {
-                    for _ in 0..net_weight {
+            for (_input_rowid, values, weight) in consolidated {
+                if weight > 0 {
+                    for _ in 0..weight {
                         let rowid = self.next_rowid;
                         self.next_rowid += 1;
+                        let value_hash = Hash128::hash_values(&values).as_u64();
                         self.union_all_rowids
                             .entry(value_hash)
                             .or_default()
@@ -347,8 +373,9 @@ impl RecursiveOperator {
                             .changes
                             .push((HashableRow::new(rowid, values.clone()), 1));
                     }
-                } else {
-                    for _ in 0..(-net_weight) {
+                } else if weight < 0 {
+                    for _ in 0..(-weight) {
+                        let value_hash = Hash128::hash_values(&values).as_u64();
                         let rowid = if let Some(rowids) = self.union_all_rowids.get_mut(&value_hash)
                         {
                             if let Some(rowid) = rowids.pop() {
@@ -719,5 +746,66 @@ mod tests {
             !op.seen_rows.contains_key(&hash),
             "seen_rows should be cleaned up when count reaches 0"
         );
+    }
+
+    /// When a base table row is UPDATEd (content changed, but the columns
+    /// projected by the recursive CTE's intermediate layers are unchanged),
+    /// the input delta carries a retraction (-1) and insertion (+1) for the
+    /// same projected values.  `normalize_delta` must NOT cancel these to
+    /// zero — the pair must survive to the final projection layer where the
+    /// differentiating columns (e.g. content) are restored.
+    ///
+    /// This reproduces the Holon split_block staleness bug: pressing Enter
+    /// truncates the original block's content in SQL, but the UI's matview
+    /// CDC stream never emits an Updated event.
+    #[test]
+    fn test_normalize_delta_preserves_update_pair_for_union_all() {
+        let mut op = RecursiveOperator::new(1, 100, /* union_all */ true);
+
+        // Seed the operator state as if a previous insert stored this value.
+        let mut base = Delta::new();
+        base.changes.push((
+            HashableRow::new(1, vec![Value::from_text("A"), Value::from_i64(0)]),
+            1,
+        ));
+        let _base_delta = op.initialize_with_base(base).unwrap();
+
+        // Delta after a base-table UPDATE: the old and new versions of the
+        // row have the SAME projection values (the CTE layer only sees id
+        // and depth, not content), so they hash to the same key.
+        let mut update_delta = Delta::new();
+        update_delta.changes.push((
+            HashableRow::new(10, vec![Value::from_text("A"), Value::from_i64(0)]),
+            -1, // retraction of old projected row
+        ));
+        update_delta.changes.push((
+            HashableRow::new(11, vec![Value::from_text("A"), Value::from_i64(0)]),
+            1, // insertion of new projected row
+        ));
+
+        let normalized = op.normalize_delta(update_delta).unwrap();
+
+        // Both entries must survive: the retraction uses the existing rowid
+        // from union_all_rowids, the insertion gets a new one.
+        let deletes: Vec<_> = normalized.changes.iter().filter(|(_, w)| *w < 0).collect();
+        let inserts: Vec<_> = normalized.changes.iter().filter(|(_, w)| *w > 0).collect();
+
+        assert_eq!(
+            deletes.len(),
+            1,
+            "retraction of the old projected row must survive; \
+             got {normalized:?}"
+        );
+        assert_eq!(
+            inserts.len(),
+            1,
+            "insertion of the new projected row must survive; \
+             got {normalized:?}"
+        );
+        assert_eq!(
+            deletes[0].0.rowid, 1,
+            "delete must reuse the original rowid from union_all_rowids"
+        );
+        assert!(inserts[0].0.rowid > 1, "insert must get a fresh rowid");
     }
 }

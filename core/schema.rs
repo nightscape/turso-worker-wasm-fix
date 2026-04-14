@@ -2116,8 +2116,7 @@ impl Schema {
         Ok(())
     }
 
-
-        fn populate_one_materialized_view(
+    fn populate_one_materialized_view(
         &mut self,
         view_name: &str,
         sql: &str,
@@ -2160,8 +2159,7 @@ impl Schema {
         let referenced_tables = incremental_view.get_referenced_table_names();
 
         let cols = incremental_view.column_schema.flat_columns();
-        let logical_to_physical_map =
-            BTreeTable::build_logical_to_physical_map(&cols, &[], true);
+        let logical_to_physical_map = BTreeTable::build_logical_to_physical_map(&cols, &[], true);
         let table = Arc::new(Table::BTree(Arc::new(BTreeTable {
             name: view_name.to_string(),
             root_page: main_root,

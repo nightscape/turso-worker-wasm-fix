@@ -18,6 +18,7 @@ mod test_ivm_join_cursor_corruption;
 mod test_ivm_json_set;
 mod test_ivm_nested_join;
 mod test_ivm_pager_bulk_insert;
+mod test_ivm_recursive_cte_update_cdc;
 mod test_ivm_selfjoin_where;
 mod test_ivm_stale_matview_reopen;
 mod test_ivm_tx_insert_or_replace;
