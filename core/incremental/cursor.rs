@@ -74,6 +74,11 @@ pub struct MaterializedViewCursor {
     // The cursor reads only from `uncommitted`, ignoring the btree.
     // Used for recursive CTE matviews during uncommitted transaction reads.
     full_result_mode: bool,
+
+    /// LIMIT from the matview's defining SELECT, applied at cursor level.
+    limit: Option<i64>,
+    /// Rows returned so far (for LIMIT enforcement).
+    rows_returned: i64,
 }
 
 impl MaterializedViewCursor {
@@ -84,6 +89,10 @@ impl MaterializedViewCursor {
         tx_state: Arc<ViewTransactionState>,
         conn: crate::sync::Arc<crate::Connection>,
     ) -> Result<Self> {
+        let limit = {
+            let view_guard = view.lock();
+            view_guard.limit
+        };
         Ok(Self {
             btree_cursor,
             view,
@@ -96,6 +105,8 @@ impl MaterializedViewCursor {
             execute_state: ExecuteState::Uninitialized,
             seek_state: SeekState::Init,
             full_result_mode: false,
+            limit,
+            rows_returned: 0,
         })
     }
 

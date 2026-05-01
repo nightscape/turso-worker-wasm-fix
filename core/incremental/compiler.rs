@@ -173,6 +173,173 @@ impl WriteRowView {
     }
 }
 
+/// State machine for writing rows to index-organized materialized views
+/// (used when ORDER BY is present). The key is a composite record:
+/// `[sort_col_vals..., rowid, remaining_col_vals..., weight]`.
+///
+/// Each I/O operation is split into two states with `sought: bool` to make
+/// re-entry safe — when the seek state transitions BEFORE the I/O operation,
+/// re-entry picks up at the mutation state.
+#[derive(Debug)]
+pub enum WriteRowViewIndex {
+    /// Seek for an existing row by composite key (eq_only=true).
+    GetRecord { sought: bool },
+    /// Existing row found, weight will be decremented or removed.
+    Deleting { sought: bool },
+    /// New or updated row will be inserted.
+    Inserting {
+        sought: bool,
+        final_weight: isize,
+        /// Full record to insert: [sort_vals..., rowid, data_cols..., weight]
+        full_record: ImmutableRecord,
+    },
+    Done,
+}
+
+impl Default for WriteRowViewIndex {
+    fn default() -> Self {
+        Self::GetRecord { sought: false }
+    }
+}
+
+impl WriteRowViewIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Write a row with weight management for index-organized storage.
+    ///
+    /// # Arguments
+    /// * `cursor` - BTree cursor with index_info set for the sort columns
+    /// * `composite_seek_key` - ImmutableRecord of [sort_vals..., rowid] for seeking
+    /// * `full_record` - ImmutableRecord of [sort_vals..., rowid, data_cols..., weight] for insert
+    /// * `weight` - The weight delta to apply
+    pub fn write_row(
+        &mut self,
+        cursor: &mut BTreeCursor,
+        composite_seek_key: &ImmutableRecord,
+        full_record: &ImmutableRecord,
+        weight: isize,
+    ) -> Result<IOResult<()>> {
+        let seek_key = SeekKey::IndexKey(composite_seek_key);
+        loop {
+            match self {
+                WriteRowViewIndex::GetRecord { sought } => {
+                    if !*sought {
+                        *self = WriteRowViewIndex::GetRecord { sought: true };
+                    }
+                    let res = return_if_io!(cursor.seek(seek_key.clone(), SeekOp::GE { eq_only: true }));
+                    match res {
+                        SeekResult::Found => {
+                            let existing_record = return_if_io!(cursor.record());
+                            let r = existing_record.ok_or_else(|| {
+                                LimboError::InternalError(format!(
+                                    "Found composite key in storage but could not read record"
+                                ))
+                            })?;
+                            let last = r.iter()?.last();
+                            let existing_weight = match last {
+                                Some(val) => match val?.to_owned() {
+                                    Value::Numeric(Numeric::Integer(w)) => w as isize,
+                                    _ => {
+                                        return Err(LimboError::InternalError(format!(
+                                            "Invalid weight value in storage for index key"
+                                        )))
+                                    }
+                                },
+                                None => {
+                                    return Err(LimboError::InternalError(format!(
+                                        "No weight value found in storage for index key"
+                                    )))
+                                }
+                            };
+
+                            let final_weight = existing_weight + weight;
+                            if final_weight <= 0 {
+                                *self = WriteRowViewIndex::Deleting { sought: false };
+                            } else {
+                                // Build full record with final weight
+                                let mut vals = full_record.get_values_owned()?;
+                                // Replace the last value (weight) with final_weight
+                                let last_idx = vals.len() - 1;
+                                vals[last_idx] = Value::from_i64(final_weight as i64);
+                                let new_full_record = ImmutableRecord::from_values(&vals, vals.len());
+                                *self = WriteRowViewIndex::Inserting {
+                                    sought: false,
+                                    final_weight,
+                                    full_record: new_full_record,
+                                };
+                            }
+                        }
+                        SeekResult::TryAdvance => {
+                            // At a leaf boundary — advance and re-check.
+                            // Pattern matches cursor.rs SeekState::Advancing.
+                            return_if_io!(cursor.next());
+                            let rowid = return_if_io!(cursor.rowid());
+                            if rowid.is_none() {
+                                // Past end — key not found
+                                if weight <= 0 {
+                                    *self = WriteRowViewIndex::Done;
+                                } else {
+                                    let record_for_insert = full_record.clone();
+                                    *self = WriteRowViewIndex::Inserting {
+                                        sought: false,
+                                        final_weight: weight,
+                                        full_record: record_for_insert,
+                                    };
+                                }
+                            } else {
+                                // Advanced to a new entry — re-evaluate at GetRecord
+                                *self = WriteRowViewIndex::GetRecord { sought: false };
+                            }
+                        }
+                        SeekResult::NotFound => {
+                            if weight <= 0 {
+                                *self = WriteRowViewIndex::Done;
+                            } else {
+                                *self = WriteRowViewIndex::Inserting {
+                                    sought: false,
+                                    final_weight: weight,
+                                    full_record: full_record.clone(),
+                                };
+                            }
+                        }
+                    }
+                }
+                WriteRowViewIndex::Deleting { sought } => {
+                    if !*sought {
+                        *self = WriteRowViewIndex::Deleting { sought: true };
+                    }
+                    return_if_io!(cursor.delete());
+                    *self = WriteRowViewIndex::Done;
+                }
+                WriteRowViewIndex::Inserting {
+                    sought,
+                    final_weight,
+                    full_record,
+                } => {
+                    let record_to_insert = full_record.clone();
+                    let weight_to_store = *final_weight;
+                    let already_sought = *sought;
+                    if !already_sought {
+                        *self = WriteRowViewIndex::Inserting {
+                            sought: true,
+                            final_weight: weight_to_store,
+                            full_record: record_to_insert.clone(),
+                        };
+                    }
+                    let btree_key = BTreeKey::new_index_key(&record_to_insert);
+                    return_if_io!(cursor.insert(&btree_key));
+                    *self = WriteRowViewIndex::Done;
+                }
+                WriteRowViewIndex::Done => {
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
+    }
+}
+
 /// State machine for commit operations
 pub enum CommitState {
     /// Initial state - ready to start commit
@@ -192,10 +359,18 @@ pub enum CommitState {
         delta: Delta,
         /// Current index in delta.changes being processed
         current_index: usize,
-        /// State for writing individual rows
+        /// State for writing individual rows (table btree)
         write_row_state: WriteRowView,
+        /// State for writing individual rows (index btree, used when ORDER BY is present)
+        write_row_index_state: WriteRowViewIndex,
         /// Cursor for view data btree - created fresh for each row
         view_cursor: Box<BTreeCursor>,
+        /// Whether this view uses index-organized storage (ORDER BY)
+        is_index_organized: bool,
+        /// Number of columns in the output (including weight)
+        num_columns: usize,
+        /// ORDER BY info copied from circuit for building composite keys
+        view_order_by: super::view::MatviewOrderBy,
     },
 }
 
@@ -525,6 +700,11 @@ pub struct DbspCircuit {
     pub(super) internal_state_root: i64,
     /// Root page for the DBSP state table's primary key index
     pub(super) internal_state_index_root: i64,
+
+    /// ORDER BY columns (empty if no ORDER BY)
+    pub order_by: super::view::MatviewOrderBy,
+    /// LIMIT clause (None if no LIMIT)
+    pub limit: Option<i64>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -540,6 +720,8 @@ impl DbspCircuit {
         main_data_root: i64,
         internal_state_root: i64,
         internal_state_index_root: i64,
+        order_by: super::view::MatviewOrderBy,
+        limit: Option<i64>,
     ) -> Self {
         // Start with an empty schema - will be updated when root is set
         let empty_schema = Arc::new(LogicalSchema::new(vec![]));
@@ -552,7 +734,24 @@ impl DbspCircuit {
             main_data_root,
             internal_state_root,
             internal_state_index_root,
+            order_by,
+            limit,
         }
+    }
+
+    /// Convenience constructor for tests and internal use where ORDER BY is not needed.
+    pub fn new_table_only(
+        main_data_root: i64,
+        internal_state_root: i64,
+        internal_state_index_root: i64,
+    ) -> Self {
+        Self::new(
+            main_data_root,
+            internal_state_root,
+            internal_state_index_root,
+            super::view::MatviewOrderBy::default(),
+            None,
+        )
     }
 
     /// Check if this circuit is running in one-shot mode (no btree storage).
@@ -885,25 +1084,43 @@ impl DbspCircuit {
                         a_w.cmp(b_w).then(a_row.rowid.cmp(&b_row.rowid))
                     });
 
+                    let is_index_organized = !self.order_by.is_empty();
+
                     // Create view cursor when entering UpdateView state
-                    let view_cursor = Box::new(BTreeCursor::new_table(
-                        pager.clone(),
-                        main_data_root,
-                        num_columns,
-                    ));
+                    let view_cursor = if is_index_organized {
+                        Box::new(BTreeCursor::new_table(
+                            pager.clone(),
+                            main_data_root,
+                            num_columns,
+                        ))
+                    } else {
+                        Box::new(BTreeCursor::new_table(
+                            pager.clone(),
+                            main_data_root,
+                            num_columns,
+                        ))
+                    };
 
                     self.commit_state = CommitState::UpdateView {
                         delta,
                         current_index: 0,
                         write_row_state: WriteRowView::new(),
+                        write_row_index_state: WriteRowViewIndex::new(),
                         view_cursor,
+                        is_index_organized,
+                        num_columns,
+                        view_order_by: self.order_by.clone(),
                     };
                 }
                 CommitState::UpdateView {
                     delta,
                     current_index,
                     write_row_state,
+                    write_row_index_state,
                     view_cursor,
+                    is_index_organized,
+                    num_columns,
+                    view_order_by,
                 } => {
                     if *current_index >= delta.changes.len() {
                         self.commit_state = CommitState::Init;
@@ -911,31 +1128,53 @@ impl DbspCircuit {
                         return Ok(IOResult::Done(delta));
                     } else {
                         let (row, weight) = delta.changes[*current_index].clone();
+                        let nc = *num_columns;
+                        let is_index = *is_index_organized;
 
-                        // If we're starting a new row (GetRecord state), we need a fresh cursor
+                        // If we're starting a new row, we need a fresh cursor
                         // due to btree cursor state machine limitations
-                        if matches!(write_row_state, WriteRowView::GetRecord) {
+                        let needs_fresh = if is_index {
+                            matches!(write_row_index_state, WriteRowViewIndex::GetRecord { .. })
+                        } else {
+                            matches!(write_row_state, WriteRowView::GetRecord)
+                        };
+                        if needs_fresh {
                             *view_cursor = Box::new(BTreeCursor::new_table(
                                 pager.clone(),
                                 main_data_root,
-                                num_columns,
+                                nc,
                             ));
                         }
 
-                        // Build the view row format: row values + weight
-                        let key = SeekKey::TableRowId(row.rowid);
-                        let row_values = row.values.clone();
-                        let build_fn = move |final_weight: isize| -> Vec<Value> {
-                            let mut values = row_values.clone();
-                            values.push(Value::from_i64(final_weight as i64));
-                            values
-                        };
+                        if is_index {
+                            let (composite_seek_key, full_record) =
+                                Self::build_composite_keys(&row.values, row.rowid, nc, &view_order_by.columns, weight);
+                            return_and_restore_if_io!(
+                                &mut self.commit_state,
+                                state,
+                                write_row_index_state.write_row(
+                                    view_cursor,
+                                    &composite_seek_key,
+                                    &full_record,
+                                    weight,
+                                )
+                            );
+                        } else {
+                            // Build the view row format: row values + weight
+                            let key = SeekKey::TableRowId(row.rowid);
+                            let row_values = row.values.clone();
+                            let build_fn = move |final_weight: isize| -> Vec<Value> {
+                                let mut values = row_values.clone();
+                                values.push(Value::from_i64(final_weight as i64));
+                                values
+                            };
 
-                        return_and_restore_if_io!(
-                            &mut self.commit_state,
-                            state,
-                            write_row_state.write_row(view_cursor, key, build_fn, weight)
-                        );
+                            return_and_restore_if_io!(
+                                &mut self.commit_state,
+                                state,
+                                write_row_state.write_row(view_cursor, key, build_fn, weight)
+                            );
+                        }
 
                         // Move to next row
                         let delta = std::mem::take(delta);
@@ -945,7 +1184,7 @@ impl DbspCircuit {
                             Box::new(BTreeCursor::new_table(
                                 pager.clone(),
                                 main_data_root,
-                                num_columns,
+                                nc,
                             )),
                         );
 
@@ -953,12 +1192,61 @@ impl DbspCircuit {
                             delta,
                             current_index: *current_index + 1,
                             write_row_state: WriteRowView::new(),
+                            write_row_index_state: WriteRowViewIndex::new(),
                             view_cursor,
+                            is_index_organized: is_index,
+                            num_columns: nc,
+                            view_order_by: view_order_by.clone(),
                         };
                     }
                 }
             }
         }
+    }
+
+    /// Build composite keys for index-organized matview writes.
+    ///
+    /// Returns (seek_key_record, full_record) where:
+    /// - seek_key_record: [sort_val1, ..., sort_valN, rowid] — used for seeking
+    /// - full_record: [sort_val1, ..., sort_valN, rowid, remaining_cols..., weight] — used for insert
+    fn build_composite_keys(
+        row_values: &[Value],
+        rowid: i64,
+        num_output_columns: usize,
+        order_by_columns: &[(usize, turso_parser::ast::SortOrder, Option<turso_parser::ast::NullsOrder>)],
+        weight: isize,
+    ) -> (ImmutableRecord, ImmutableRecord) {
+        let num_sort_cols = order_by_columns.len();
+        let num_data_cols = num_output_columns - 1; // minus the weight column
+        let mut seek_vals = Vec::with_capacity(num_sort_cols + 1);
+        let mut full_vals = Vec::with_capacity(num_output_columns);
+
+        // Add sort column values
+        for &(col_idx, _, _) in order_by_columns {
+            let val = row_values.get(col_idx).cloned().unwrap_or(Value::Null);
+            seek_vals.push(val.clone());
+            full_vals.push(val);
+        }
+
+        // Add rowid
+        seek_vals.push(Value::from_i64(rowid));
+        full_vals.push(Value::from_i64(rowid));
+
+        // Add remaining non-sort data columns
+        let sort_indices: std::collections::HashSet<usize> =
+            order_by_columns.iter().map(|&(i, _, _)| i).collect();
+        for (i, val) in row_values.iter().enumerate() {
+            if i < num_data_cols && !sort_indices.contains(&i) {
+                full_vals.push(val.clone());
+            }
+        }
+
+        // Add weight
+        full_vals.push(Value::from_i64(weight as i64));
+
+        let seek_record = ImmutableRecord::from_values(&seek_vals, seek_vals.len());
+        let full_record = ImmutableRecord::from_values(&full_vals, full_vals.len());
+        (seek_record, full_record)
     }
 
     /// Execute a specific node in the circuit
@@ -1385,12 +1673,16 @@ impl DbspCompiler {
         main_data_root: i64,
         internal_state_root: i64,
         internal_state_index_root: i64,
+        order_by: super::view::MatviewOrderBy,
+        limit: Option<i64>,
     ) -> Self {
         Self {
             circuit: DbspCircuit::new(
                 main_data_root,
                 internal_state_root,
                 internal_state_index_root,
+                order_by,
+                limit,
             ),
             recursive_cte_refs: HashMap::default(),
         }
@@ -3472,7 +3764,7 @@ mod tests {
                     let mut builder = LogicalPlanBuilder::new(&schema);
                     let logical_plan = builder.build_statement(&stmt).unwrap();
                     (
-                        DbspCompiler::new(main_root_page, dbsp_state_page, dbsp_state_index_page)
+                        DbspCompiler::new(main_root_page, dbsp_state_page, dbsp_state_index_page, crate::incremental::view::MatviewOrderBy::default(), None)
                             .compile(&logical_plan)
                             .unwrap(),
                         pager,
@@ -5370,7 +5662,7 @@ mod tests {
         let (pager, p1, p2, p3) = setup_btree_for_circuit();
 
         // Test that circuit properly consolidates state when rowid changes
-        let mut circuit = DbspCircuit::new(p1, p2, p3);
+        let mut circuit = DbspCircuit::new_table_only(p1, p2, p3);
 
         // Create a simple filter node
         let schema = Arc::new(LogicalSchema::new(vec![

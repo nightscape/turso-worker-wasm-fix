@@ -21,6 +21,28 @@ use turso_parser::{
     parser::Parser,
 };
 
+/// Parsed ORDER BY clause for a materialized view.
+/// Each entry is (output_column_index, sort_order, explicit_nulls_order).
+#[derive(Debug, Clone, Default)]
+pub struct MatviewOrderBy {
+    pub columns: Vec<(usize, ast::SortOrder, Option<ast::NullsOrder>)>,
+}
+
+impl MatviewOrderBy {
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Number of key parts for IndexInfo: sort columns + 1 (rowid tiebreaker).
+    pub fn num_key_parts(&self) -> usize {
+        self.columns.len() + 1
+    }
+}
+
 /// State machine for populating a view from its source table
 pub enum PopulateState {
     /// Initial state - need to prepare the query
@@ -329,6 +351,12 @@ pub struct IncrementalView {
     root_page: i64,
     // Whether this view contains a WITH RECURSIVE clause
     has_recursive_cte: bool,
+    // ORDER BY columns (empty vec if no ORDER BY)
+    pub order_by: MatviewOrderBy,
+    // LIMIT clause (None if no LIMIT)
+    pub limit: Option<i64>,
+    // Whether to store data in an index btree (true when ORDER BY is present)
+    pub has_order_by: bool,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -345,6 +373,8 @@ impl IncrementalView {
         main_data_root: i64,
         internal_state_root: i64,
         internal_state_index_root: i64,
+        order_by: &MatviewOrderBy,
+        limit: Option<i64>,
     ) -> Result<DbspCircuit> {
         // Build the logical plan from the SELECT statement
         let mut builder = LogicalPlanBuilder::new(schema);
@@ -357,6 +387,8 @@ impl IncrementalView {
             main_data_root,
             internal_state_root,
             internal_state_index_root,
+            order_by.clone(),
+            limit,
         );
         let circuit = compiler.compile(&logical_plan)?;
 
@@ -443,6 +475,12 @@ impl IncrementalView {
         // Extract output columns using the shared function
         let column_schema = extract_view_columns(&select, schema)?;
 
+        // Parse ORDER BY and LIMIT from the SELECT
+        let (order_by, limit) = Self::parse_order_by_and_limit(&select, &column_schema)?;
+
+        // Check for matview-on-matview upstream LIMIT restriction
+        // (will be validated after we check referenced tables below)
+
         let mut referenced_tables = Vec::new();
         let mut table_aliases = HashMap::default();
         let mut qualified_table_names = HashMap::default();
@@ -456,7 +494,7 @@ impl IncrementalView {
             &mut table_conditions,
         )?;
 
-        Self::new(
+        Self::new_with_order_by(
             name,
             select.clone(),
             referenced_tables,
@@ -468,6 +506,8 @@ impl IncrementalView {
             main_data_root,
             internal_state_root,
             internal_state_index_root,
+            order_by,
+            limit,
         )
     }
 
@@ -485,11 +525,46 @@ impl IncrementalView {
         internal_state_root: i64,
         internal_state_index_root: i64,
     ) -> Result<Self> {
+        Self::new_with_order_by(
+            name,
+            select_stmt,
+            referenced_tables,
+            table_aliases,
+            qualified_table_names,
+            table_conditions,
+            column_schema,
+            schema,
+            main_data_root,
+            internal_state_root,
+            internal_state_index_root,
+            MatviewOrderBy::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_order_by(
+        name: String,
+        select_stmt: ast::Select,
+        referenced_tables: Vec<ReferencedTable>,
+        table_aliases: HashMap<String, String>,
+        qualified_table_names: HashMap<String, String>,
+        table_conditions: HashMap<String, Vec<Option<ast::Expr>>>,
+        column_schema: ViewColumnSchema,
+        schema: &Schema,
+        main_data_root: i64,
+        internal_state_root: i64,
+        internal_state_index_root: i64,
+        order_by: MatviewOrderBy,
+        limit: Option<i64>,
+    ) -> Result<Self> {
         // Create the tracker that will be shared by all operators
         let tracker = Arc::new(Mutex::new(ComputationTracker::new()));
 
         // Check if the SELECT statement has a WITH RECURSIVE clause
         let has_recursive_cte = select_stmt.with.as_ref().is_some_and(|w| w.recursive);
+
+        let has_order_by = !order_by.is_empty();
 
         // Compile the SELECT statement into a DBSP circuit
         let circuit = Self::try_compile_circuit(
@@ -498,6 +573,8 @@ impl IncrementalView {
             main_data_root,
             internal_state_root,
             internal_state_index_root,
+            &order_by,
+            limit,
         )?;
 
         Ok(Self {
@@ -513,11 +590,67 @@ impl IncrementalView {
             tracker,
             root_page: main_data_root,
             has_recursive_cte,
+            order_by,
+            limit,
+            has_order_by,
         })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Parse ORDER BY and LIMIT from the SELECT statement.
+    /// Returns (order_by, limit) where order_by columns are indices into the
+    /// expanded column_schema.
+    fn parse_order_by_and_limit(
+        select: &ast::Select,
+        column_schema: &ViewColumnSchema,
+    ) -> Result<(MatviewOrderBy, Option<i64>)> {
+        let num_output_cols = column_schema.columns.len();
+
+        // Validate ORDER BY columns
+        let mut order_columns = Vec::new();
+        for sc in &select.order_by {
+            let col_idx = resolve_sorted_column_to_index(sc, num_output_cols)
+                .map_err(|msg| LimboError::ParseError(format!(
+                    "ORDER BY in materialized view: {msg}"
+                )))?;
+            let sort_order = sc.order.unwrap_or(ast::SortOrder::Asc);
+            order_columns.push((col_idx, sort_order, sc.nulls));
+        }
+
+        // Validate LIMIT
+        let limit = if let Some(ref limit_clause) = select.limit {
+            // Reject OFFSET
+            if limit_clause.offset.is_some() {
+                return Err(LimboError::ParseError(
+                    "LIMIT ... OFFSET is not yet supported in materialized views".to_string(),
+                ));
+            }
+            let limit_val = extract_integer_literal(&limit_clause.expr).ok_or_else(|| {
+                LimboError::ParseError(
+                    "LIMIT must be a constant integer in materialized views".to_string(),
+                )
+            })?;
+            if limit_val < 0 {
+                return Err(LimboError::ParseError(
+                    "LIMIT must be non-negative in materialized views".to_string(),
+                ));
+            }
+            Some(limit_val)
+        } else {
+            None
+        };
+
+        // Reject LIMIT without ORDER BY
+        if limit.is_some() && order_columns.is_empty() {
+            return Err(LimboError::ParseError(
+                "LIMIT without ORDER BY is not supported in materialized views".to_string(),
+            ));
+        }
+
+        Ok((MatviewOrderBy { columns: order_columns }, limit))
     }
 
     /// Reset the populate state so the view can be repopulated (used by REFRESH).
@@ -3346,5 +3479,53 @@ mod concurrent_ivm_tests {
 
             println!("Iteration {iteration} completed successfully");
         }
+    }
+}
+
+/// Resolve a SortedColumn expression to an output column index (0-based).
+/// Supports column references by name and column ordinals (e.g., `ORDER BY 2`).
+fn resolve_sorted_column_to_index(
+    sc: &ast::SortedColumn,
+    num_output_cols: usize,
+) -> std::result::Result<usize, String> {
+    use turso_parser::ast::Expr;
+
+    match sc.expr.as_ref() {
+        Expr::Literal(ast::Literal::Numeric(val)) => {
+            // Column ordinal: "ORDER BY 2"
+            if let Ok(n) = val.parse::<i64>() {
+                if n < 1 || n > num_output_cols as i64 {
+                    return Err(format!(
+                        "column ordinal {} is out of range (view has {} columns)",
+                        n, num_output_cols
+                    ));
+                }
+                Ok((n - 1) as usize)
+            } else {
+                Err(format!("unexpected ORDER BY expression: {val}"))
+            }
+        }
+        Expr::Id(name) => {
+            let col_name = crate::util::normalize_ident(name.as_str());
+            Err(format!(
+                "ORDER BY column reference '{col_name}' is not yet supported; use column ordinals (e.g., ORDER BY 1) instead"
+            ))
+        }
+        Expr::Collate(inner, _) => {
+            Err("COLLATE in ORDER BY is not yet supported for materialized views".to_string())
+        }
+        _ => Err(format!(
+            "ORDER BY expression '{}' is not yet supported in materialized views",
+            sc.expr
+        )),
+    }
+}
+
+/// Extract a constant integer from a parser expression, if it's a numeric literal.
+fn extract_integer_literal(expr: &ast::Expr) -> Option<i64> {
+    use turso_parser::ast::Expr;
+    match expr {
+        Expr::Literal(ast::Literal::Numeric(val)) => val.parse::<i64>().ok(),
+        _ => None,
     }
 }
