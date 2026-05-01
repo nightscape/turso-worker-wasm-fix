@@ -92,14 +92,21 @@ pub fn translate_create_materialized_view(
     // Reconstruct the SQL string for storage
     let sql = create_materialized_view_to_str(&view_name.name.as_ident(), select_stmt);
 
-    // Create a btree for storing the materialized view state
-    // This btree will hold the materialized rows (row_id -> values)
+    // Create a btree for storing the materialized view state.
+    // For ORDER BY views we use an index btree (composite-keyed by sort columns
+    // + rowid), so reads naturally walk in sort order; otherwise a table btree
+    // keyed by rowid.
     let view_root_reg = program.alloc_register();
 
+    let view_btree_flags = if !select_stmt.order_by.is_empty() {
+        CreateBTreeFlags::new_index()
+    } else {
+        CreateBTreeFlags::new_table()
+    };
     program.emit_insn(Insn::CreateBtree {
         db: database_id,
         root: view_root_reg,
-        flags: CreateBTreeFlags::new_table(),
+        flags: view_btree_flags,
     });
 
     // Create a second btree for DBSP operator state (e.g., aggregate state)
@@ -504,9 +511,22 @@ pub fn translate_refresh_materialized_view(
         )));
     }
 
-    // Open the matview's btree cursor
+    // Open the matview's btree cursor.
+    //
+    // For ORDER BY views the underlying btree is leaf-index, so the cursor
+    // must be allocated as a MaterializedView cursor (which routes through
+    // OpOpenRead's view-aware branch and picks the right BTreeCursor type
+    // based on `view.has_order_by()`). For plain matviews we use a table
+    // cursor directly.
     let root_page = btree_table.root_page;
-    let view_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(btree_table));
+    let mv = resolver.with_schema(database_id, |s| {
+        s.get_materialized_view(&normalized_view_name)
+    });
+    let view_cursor_id = if let Some(view_arc) = mv {
+        program.alloc_cursor_id(CursorType::MaterializedView(btree_table, view_arc))
+    } else {
+        program.alloc_cursor_id(CursorType::BTreeTable(btree_table))
+    };
     program.emit_insn(Insn::OpenWrite {
         cursor_id: view_cursor_id,
         root_page: root_page.into(),

@@ -1200,15 +1200,35 @@ pub fn op_open_read(
 
     match cursor_type {
         CursorType::MaterializedView(_, view_mutex) => {
-            // This is a materialized view with storage
-            // Create btree cursor for reading the persistent data
-
-            let btree_cursor = Box::new(BTreeCursor::new_table(
-                pager.clone(),
-                maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                num_columns,
-            ));
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
+            // This is a materialized view with storage.
+            // ORDER BY views are stored in an index btree (composite key
+            // [sort_v..., rowid, non_sort_data..., weight]); plain matviews
+            // are stored in a table btree keyed by rowid.
+            let (btree_cursor, mvcc_cursor_type): (Box<dyn CursorTrait>, MvccCursorType) = {
+                let view_guard = view_mutex.lock();
+                if !view_guard.order_by.is_empty() {
+                    let index_info = view_guard.order_by.to_index_info();
+                    (
+                        Box::new(BTreeCursor::new_index_with_index_info(
+                            pager.clone(),
+                            maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                            index_info,
+                            num_columns,
+                        )),
+                        MvccCursorType::Table,
+                    )
+                } else {
+                    (
+                        Box::new(BTreeCursor::new_table(
+                            pager.clone(),
+                            maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                            num_columns,
+                        )),
+                        MvccCursorType::Table,
+                    )
+                }
+            };
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, mvcc_cursor_type)?;
 
             // Look up the view's transaction state if it exists.
             // Don't create one here — creating a spurious entry would cause
@@ -11058,6 +11078,27 @@ pub fn op_open_write(
                         table_rc.as_ref(),
                         num_columns,
                     ))
+                }
+                CursorType::MaterializedView(_, view_mutex) => {
+                    // ORDER BY views own an index btree; plain matviews own a
+                    // table btree. The cursor type must match the underlying
+                    // page format.
+                    let view_guard = view_mutex.lock();
+                    if !view_guard.order_by.is_empty() {
+                        let index_info = view_guard.order_by.to_index_info();
+                        Box::new(BTreeCursor::new_index_with_index_info(
+                            pager,
+                            maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                            index_info,
+                            num_columns,
+                        ))
+                    } else {
+                        Box::new(BTreeCursor::new_table(
+                            pager,
+                            maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                            num_columns,
+                        ))
+                    }
                 }
                 _ => Box::new(BTreeCursor::new_table(
                     pager,

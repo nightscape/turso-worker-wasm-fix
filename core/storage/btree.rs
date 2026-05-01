@@ -903,6 +903,19 @@ impl BTreeCursor {
         Ok(cursor)
     }
 
+    /// Like `new_index` but takes a pre-built `IndexInfo` directly.
+    /// Used by materialized views with ORDER BY, which have no schema-side `Index` entry.
+    pub fn new_index_with_index_info(
+        pager: Arc<Pager>,
+        root_page: i64,
+        index_info: IndexInfo,
+        num_columns: usize,
+    ) -> Self {
+        let mut cursor = Self::new(pager, root_page, num_columns);
+        cursor.index_info = Some(Arc::new(index_info));
+        cursor
+    }
+
     /// Resets the cached count state so the next `count()` call re-traverses the
     /// btree. Must be called after any mutation (insert, delete, clear) that may
     /// change the number of rows in the tree.

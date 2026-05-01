@@ -930,7 +930,7 @@ impl DbspCircuit {
         }
 
         let num_columns = self.output_schema.columns.len() + 1;
-        let rows = Self::read_btree_rows(pager, self.main_data_root, num_columns)?;
+        let rows = Self::read_btree_rows(pager, self.main_data_root, num_columns, &self.order_by)?;
 
         if rows.is_empty() {
             return Ok(());
@@ -952,25 +952,40 @@ impl DbspCircuit {
     }
 
     /// Read all (rowid, values) pairs from a btree.
+    ///
+    /// For ORDER BY (index-organized) views, the on-disk record layout is
+    /// `[sort_v_1, ..., sort_v_N, rowid, non_sort_data_cols..., weight]`, so
+    /// the cursor must be opened as an index cursor and the rowid extracted
+    /// manually from `record.values[num_sort_cols]`. For table-organized
+    /// views, the layout is `[data_cols..., weight]` and the rowid is the
+    /// btree key.
     fn read_btree_rows(
         pager: &Arc<Pager>,
         root_page: i64,
         num_columns: usize,
+        order_by: &super::view::MatviewOrderBy,
     ) -> Result<Vec<(i64, Vec<Value>)>> {
         let mut rows = Vec::new();
-        let mut btree_cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        let mut btree_cursor = if order_by.is_empty() {
+            BTreeCursor::new_table(pager.clone(), root_page, num_columns)
+        } else {
+            BTreeCursor::new_index_with_index_info(
+                pager.clone(),
+                root_page,
+                order_by.to_index_info(),
+                num_columns,
+            )
+        };
 
         pager.io.block(|| btree_cursor.rewind())?;
+
+        let num_sort_cols = order_by.len();
+        let is_index_organized = !order_by.is_empty();
 
         loop {
             if btree_cursor.is_empty() {
                 break;
             }
-
-            let rowid = pager
-                .io
-                .block(|| btree_cursor.rowid())?
-                .expect("cursor not empty");
 
             let record = loop {
                 match btree_cursor.record()? {
@@ -981,16 +996,53 @@ impl DbspCircuit {
             .expect("cursor not empty")
             .to_owned();
 
+            let column_count = record.column_count();
             // Last column is the weight, skip it
-            let num_data_columns = record.column_count() - 1;
-            let mut values = Vec::with_capacity(num_data_columns);
-            let mut values_iter = record.iter()?;
-            for _ in 0..num_data_columns {
-                let value = values_iter.next().expect("checked bounds")?;
-                values.push(value.to_owned());
+            let num_data_columns = column_count - 1;
+
+            if is_index_organized {
+                // Index layout: [sort_v_1..N, rowid, non_sort_data..., weight].
+                // Extract rowid from position `num_sort_cols`; reconstruct
+                // logical-order data values.
+                let mut all_vals = Vec::with_capacity(column_count);
+                let mut iter = record.iter()?;
+                for _ in 0..column_count {
+                    all_vals.push(iter.next().expect("checked bounds")?.to_owned());
+                }
+                // weight is last
+                all_vals.pop();
+                // rowid is at position num_sort_cols
+                let rowid_val = all_vals.remove(num_sort_cols);
+                let rowid = match rowid_val {
+                    Value::Numeric(Numeric::Integer(r)) => r,
+                    _ => {
+                        return Err(LimboError::InternalError(format!(
+                            "expected integer rowid in matview index record at position {num_sort_cols}, found {rowid_val:?}"
+                        )))
+                    }
+                };
+                // all_vals now holds storage-order data values (sort cols first,
+                // then non-sort cols in input order). For restore_state_from_btree_data
+                // the values just need to round-trip through the recursive operator;
+                // logical column order isn't strictly required here. But to keep the
+                // contract uniform we permute back to logical order using the
+                // sort-column index map.
+                let logical = order_by.permute_storage_to_logical(&all_vals);
+                rows.push((rowid, logical));
+            } else {
+                let rowid = pager
+                    .io
+                    .block(|| btree_cursor.rowid())?
+                    .expect("cursor not empty");
+                let mut values = Vec::with_capacity(num_data_columns);
+                let mut values_iter = record.iter()?;
+                for _ in 0..num_data_columns {
+                    let value = values_iter.next().expect("checked bounds")?;
+                    values.push(value.to_owned());
+                }
+                rows.push((rowid, values));
             }
 
-            rows.push((rowid, values));
             pager.io.block(|| btree_cursor.next())?;
         }
 
@@ -1086,11 +1138,15 @@ impl DbspCircuit {
 
                     let is_index_organized = !self.order_by.is_empty();
 
-                    // Create view cursor when entering UpdateView state
-                    let view_cursor = if is_index_organized {
-                        Box::new(BTreeCursor::new_table(
+                    // Create view cursor when entering UpdateView state.
+                    // ORDER BY views use an index btree (composite-keyed by
+                    // sort cols + rowid); plain matviews use a table btree
+                    // keyed by rowid.
+                    let view_cursor: Box<BTreeCursor> = if is_index_organized {
+                        Box::new(BTreeCursor::new_index_with_index_info(
                             pager.clone(),
                             main_data_root,
+                            self.order_by.to_index_info(),
                             num_columns,
                         ))
                     } else {
@@ -1139,11 +1195,20 @@ impl DbspCircuit {
                             matches!(write_row_state, WriteRowView::GetRecord)
                         };
                         if needs_fresh {
-                            *view_cursor = Box::new(BTreeCursor::new_table(
-                                pager.clone(),
-                                main_data_root,
-                                nc,
-                            ));
+                            *view_cursor = if is_index {
+                                Box::new(BTreeCursor::new_index_with_index_info(
+                                    pager.clone(),
+                                    main_data_root,
+                                    view_order_by.to_index_info(),
+                                    nc,
+                                ))
+                            } else {
+                                Box::new(BTreeCursor::new_table(
+                                    pager.clone(),
+                                    main_data_root,
+                                    nc,
+                                ))
+                            };
                         }
 
                         if is_index {
@@ -1178,15 +1243,23 @@ impl DbspCircuit {
 
                         // Move to next row
                         let delta = std::mem::take(delta);
-                        // Take ownership of view_cursor - we'll create a new one for next row if needed
-                        let view_cursor = std::mem::replace(
-                            view_cursor,
+                        // Take ownership of view_cursor - we'll create a new one for next row if needed.
+                        // The replacement must match the btree page format.
+                        let placeholder: Box<BTreeCursor> = if is_index {
+                            Box::new(BTreeCursor::new_index_with_index_info(
+                                pager.clone(),
+                                main_data_root,
+                                view_order_by.to_index_info(),
+                                nc,
+                            ))
+                        } else {
                             Box::new(BTreeCursor::new_table(
                                 pager.clone(),
                                 main_data_root,
                                 nc,
-                            )),
-                        );
+                            ))
+                        };
+                        let view_cursor = std::mem::replace(view_cursor, placeholder);
 
                         self.commit_state = CommitState::UpdateView {
                             delta,
@@ -2466,6 +2539,19 @@ impl DbspCompiler {
                     executable,
                 );
                 Ok(node_id)
+            }
+            LogicalPlan::Sort(sort) => {
+                // ORDER BY for materialized views is handled by the storage
+                // layer (the matview's output btree is index-organized when
+                // the SELECT has ORDER BY). The DBSP circuit itself works on
+                // unordered Z-sets, so we just pass through to the input.
+                self.compile_plan(&sort.input)
+            }
+            LogicalPlan::Limit(limit) => {
+                // LIMIT for materialized views is enforced at the cursor
+                // level (the matview stores every row but the cursor stops
+                // walking after N). DBSP doesn't model LIMIT directly.
+                self.compile_plan(&limit.input)
             }
             LogicalPlan::Values(values) => {
                 // Evaluate literal expressions to get concrete values

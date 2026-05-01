@@ -41,6 +41,68 @@ impl MatviewOrderBy {
     pub fn num_key_parts(&self) -> usize {
         self.columns.len() + 1
     }
+
+    /// Permute a storage-order data tuple back into logical column order.
+    ///
+    /// Storage layout (after rowid + weight have been stripped): the first
+    /// `N` positions hold the user-specified sort columns in `ORDER BY`
+    /// order; the remaining positions hold non-sort columns in
+    /// logical-index-ascending order.
+    ///
+    /// `storage` MUST have length equal to the number of *logical* output
+    /// data columns (i.e. `output_schema.columns.len()`).
+    pub fn permute_storage_to_logical(&self, storage: &[Value]) -> Vec<Value> {
+        let num_data_cols = storage.len();
+        let mut logical = vec![Value::Null; num_data_cols];
+        let sort_set: HashSet<usize> = self.columns.iter().map(|(i, _, _)| *i).collect();
+        // Sort columns: storage[i] → logical[order_by.columns[i].0]
+        for (storage_pos, (logical_pos, _, _)) in self.columns.iter().enumerate() {
+            logical[*logical_pos] = storage[storage_pos].clone();
+        }
+        // Non-sort columns: storage positions [N..) hold logical positions in
+        // ascending order, skipping the sort-column positions.
+        let mut j = self.columns.len();
+        for l in 0..num_data_cols {
+            if !sort_set.contains(&l) {
+                logical[l] = storage[j].clone();
+                j += 1;
+            }
+        }
+        logical
+    }
+
+    /// Build the synthetic IndexInfo describing the on-disk record layout.
+    ///
+    /// Layout: `[sort_v_1, ..., sort_v_N, rowid, non_sort_data_cols..., weight]`
+    ///
+    /// `has_rowid` is `false` because `BTreeCursor::get_index_rowid_from_record`
+    /// reads the LAST record value as rowid — that would be the weight column,
+    /// not the rowid. Rowid extraction for matview cursors is done manually at
+    /// `record.values[num_sort_cols]`.
+    pub fn to_index_info(&self) -> crate::types::IndexInfo {
+        use crate::translate::collate::CollationSeq;
+        use crate::types::{IndexInfo, KeyInfo};
+        let mut key_info = Vec::with_capacity(self.columns.len() + 1);
+        for (_, sort_order, nulls_order) in &self.columns {
+            key_info.push(KeyInfo {
+                sort_order: *sort_order,
+                collation: CollationSeq::Binary, // COLLATE in ORDER BY rejected at DDL
+                nulls_order: *nulls_order,
+            });
+        }
+        // rowid tiebreaker — matches IndexInfo::new_from_index for indexes with rowid
+        key_info.push(KeyInfo {
+            sort_order: ast::SortOrder::Asc,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        });
+        IndexInfo {
+            key_info,
+            has_rowid: false,
+            num_cols: self.columns.len() + 1,
+            is_unique: true,
+        }
+    }
 }
 
 /// State machine for populating a view from its source table

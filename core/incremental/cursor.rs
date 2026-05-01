@@ -79,6 +79,11 @@ pub struct MaterializedViewCursor {
     limit: Option<i64>,
     /// Rows returned so far (for LIMIT enforcement).
     rows_returned: i64,
+
+    /// True if the matview has ORDER BY (uses an index btree with composite keys).
+    is_index_organized: bool,
+    /// Cached copy of the matview's ORDER BY metadata. Empty for non-ORDER-BY views.
+    order_by: super::view::MatviewOrderBy,
 }
 
 impl MaterializedViewCursor {
@@ -89,9 +94,13 @@ impl MaterializedViewCursor {
         tx_state: Arc<ViewTransactionState>,
         conn: crate::sync::Arc<crate::Connection>,
     ) -> Result<Self> {
-        let limit = {
+        let (limit, order_by, is_index_organized) = {
             let view_guard = view.lock();
-            view_guard.limit
+            (
+                view_guard.limit,
+                view_guard.order_by.clone(),
+                !view_guard.order_by.is_empty(),
+            )
         };
         Ok(Self {
             btree_cursor,
@@ -107,6 +116,8 @@ impl MaterializedViewCursor {
             full_result_mode: false,
             limit,
             rows_returned: 0,
+            is_index_organized,
+            order_by,
         })
     }
 
@@ -148,29 +159,30 @@ impl MaterializedViewCursor {
         Ok(IOResult::Done(()))
     }
 
-    // Read the current btree entry as a vector (empty if no current position)
+    // Read the current btree entry as a vector (empty if no current position).
+    //
+    // For ORDER BY (index-organized) views, the on-disk record layout is
+    // `[sort_v_1, ..., sort_v_N, rowid, non_sort_data..., weight]`. We MUST
+    // NOT use `btree_cursor.rowid()` here because the matview's IndexInfo has
+    // `has_rowid: false` (the last record value is `weight`, not rowid). We
+    // detect "no record" via `record()` returning `None` instead.
+    //
+    // The returned `HashableRow.values` is always in **logical** column
+    // order so that downstream merge-with-uncommitted-overlay works on
+    // matching value tuples regardless of storage layout.
     fn read_btree_delta_entry(&mut self) -> Result<IOResult<Vec<(HashableRow, isize)>>> {
-        let btree_rowid = return_if_io!(self.btree_cursor.rowid());
-        let rowid = match btree_rowid {
-            None => return Ok(IOResult::Done(Vec::new())),
-            Some(rowid) => rowid,
+        let btree_record = return_if_io!(self.btree_cursor.record());
+        let Some(btree_record) = btree_record else {
+            return Ok(IOResult::Done(Vec::new()));
         };
-
-        let btree_record = return_if_io!(self.btree_cursor.record()).ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "Invalid data in materialized view: found a rowid, but not the row!".to_string(),
-            )
-        })?;
         let mut btree_values = btree_record.get_values_owned()?;
 
-        // The last column should be the weight
+        // The last column is the weight (both layouts).
         let weight_value = btree_values.pop().ok_or_else(|| {
             crate::LimboError::InternalError(
                 "Invalid data in materialized view: no weight column found".to_string(),
             )
         })?;
-
-        // Convert the Value to isize weight
         let weight = match weight_value {
             Value::Numeric(Numeric::Integer(w)) => w as isize,
             _ => {
@@ -179,15 +191,48 @@ impl MaterializedViewCursor {
                 )))
             }
         };
-
         if weight <= 0 {
             return Err(crate::LimboError::InternalError(format!(
                 "Invalid data in materialized view: expected a positive weight, found {weight}"
             )));
         }
 
+        let (rowid, logical_values) = if self.is_index_organized {
+            // Index layout: [sort_v..N, rowid, non_sort_data...].
+            // After popping `weight`, `btree_values` has length num_data_cols.
+            let num_sort_cols = self.order_by.len();
+            if btree_values.len() <= num_sort_cols {
+                return Err(crate::LimboError::InternalError(format!(
+                    "Invalid data in materialized view: expected at least {} columns + rowid, got {}",
+                    num_sort_cols,
+                    btree_values.len()
+                )));
+            }
+            let rowid_val = btree_values.remove(num_sort_cols);
+            let rowid = match rowid_val {
+                Value::Numeric(Numeric::Integer(r)) => r,
+                _ => {
+                    return Err(crate::LimboError::InternalError(format!(
+                        "Invalid data in materialized view: expected integer rowid in index record at position {num_sort_cols}, found {rowid_val:?}"
+                    )))
+                }
+            };
+            // Permute storage order → logical order.
+            let logical = self.order_by.permute_storage_to_logical(&btree_values);
+            (rowid, logical)
+        } else {
+            // Table layout: rowid is the btree key.
+            let btree_rowid = return_if_io!(self.btree_cursor.rowid());
+            let rowid = btree_rowid.ok_or_else(|| {
+                crate::LimboError::InternalError(
+                    "Invalid data in materialized view: found a record, but no rowid!".to_string(),
+                )
+            })?;
+            (rowid, btree_values)
+        };
+
         Ok(IOResult::Done(vec![(
-            HashableRow::new(rowid, btree_values),
+            HashableRow::new(rowid, logical_values),
             weight,
         )]))
     }
@@ -350,6 +395,15 @@ impl MaterializedViewCursor {
     }
 
     pub fn next(&mut self) -> Result<IOResult<bool>> {
+        // ORDER BY (index-organized) views walk the btree in composite-key
+        // order via the underlying btree's `next()`. Slice-0 implementation
+        // does NOT merge with the uncommitted overlay — in-transaction reads
+        // of ORDER BY views will only see committed data. (Slice 1 wires up
+        // the overlay merging with composite-key ordering.)
+        if self.is_index_organized {
+            return self.next_index_organized();
+        }
+
         // If there's a pending seek operation (due to IO), complete it first.
         // SeekState::Seek or SeekState::Advancing means IO was interrupted mid-seek and we need to resume.
         // SeekState::Init means cursor was never positioned - don't resume, fall through to check current_row.
@@ -373,6 +427,20 @@ impl MaterializedViewCursor {
         Ok(IOResult::Done(result == SeekResult::Found))
     }
 
+    /// Slice-0 cursor advance for ORDER BY views: walks the index btree in
+    /// composite-key order, no uncommitted-overlay merging.
+    fn next_index_organized(&mut self) -> Result<IOResult<bool>> {
+        return_if_io!(self.btree_cursor.next());
+        let entry = return_if_io!(self.read_btree_delta_entry());
+        if let Some((row, _weight)) = entry.into_iter().next() {
+            self.current_row = Some((row.rowid, row.values));
+            Ok(IOResult::Done(true))
+        } else {
+            self.current_row = None;
+            Ok(IOResult::Done(false))
+        }
+    }
+
     pub fn column(&mut self, col: usize) -> Result<IOResult<Value>> {
         if let Some((_, ref values)) = self.current_row {
             Ok(IOResult::Done(
@@ -388,6 +456,17 @@ impl MaterializedViewCursor {
     }
 
     pub fn rewind(&mut self) -> Result<IOResult<()>> {
+        if self.is_index_organized {
+            // Slice 0: walk the index btree directly, no overlay merging.
+            return_if_io!(self.btree_cursor.rewind());
+            let entry = return_if_io!(self.read_btree_delta_entry());
+            self.current_row = entry
+                .into_iter()
+                .next()
+                .map(|(row, _)| (row.rowid, row.values));
+            return Ok(IOResult::Done(()));
+        }
+
         return_if_io!(self.ensure_tx_changes_computed());
         // Seek GT from i64::MIN to find the first row using internal do_seek
         let _result = return_if_io!(self.do_seek(i64::MIN, SeekOp::GT));
