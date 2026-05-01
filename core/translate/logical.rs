@@ -1574,7 +1574,7 @@ impl<'a> LogicalPlanBuilder<'a> {
             {
                 let mut modified_args = Vec::new();
                 for arg in args {
-                    // Check if the argument is a simple column reference or a complex expression
+                    // Check if the argument is a simple column reference, a literal, or a complex expression
                     match arg {
                         LogicalExpr::Column(_) => {
                             // Simple column - just use it
@@ -1593,6 +1593,12 @@ impl<'a> LogicalPlanBuilder<'a> {
                                     });
                                 }
                             }
+                        }
+                        LogicalExpr::Literal(_) => {
+                            // Literals are constants — no per-row evaluation needed.
+                            // Pass through verbatim so downstream consumers (e.g. the
+                            // IVM compiler's group_concat separator) can recognize them.
+                            modified_args.push(arg.clone());
                         }
                         _ => {
                             // Complex expression - we need to project it first
@@ -2481,6 +2487,10 @@ impl<'a> LogicalPlanBuilder<'a> {
             b"STRING_AGG" => Some(AggFunc::StringAgg),
             b"TOTAL" => Some(AggFunc::Total),
             b"ARRAY_AGG" => Some(AggFunc::ArrayAgg),
+            #[cfg(feature = "json")]
+            b"JSON_GROUP_ARRAY" => Some(AggFunc::JsonGroupArray),
+            #[cfg(feature = "json")]
+            b"JSONB_GROUP_ARRAY" => Some(AggFunc::JsonbGroupArray),
             _ => None,
         })
     }

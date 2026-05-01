@@ -438,10 +438,20 @@ impl IncrementalView {
         order_by: &MatviewOrderBy,
         limit: Option<i64>,
     ) -> Result<DbspCircuit> {
-        // Build the logical plan from the SELECT statement
+        // Build the logical plan from the SELECT statement.
+        //
+        // We strip ORDER BY and LIMIT from the SELECT before logical-plan
+        // building because both are enforced by the storage layer (the
+        // matview's index btree gives sort order; the cursor enforces
+        // LIMIT). The general logical-plan `build_limit` rejects negative
+        // LIMITs, so passing through the user's `LIMIT -1` (= unlimited)
+        // would fail there. The original `select_stmt` keeps ORDER BY/LIMIT
+        // for SQL round-trips (recursive-CTE full-result mode etc.).
+        let mut select_for_plan = select.clone();
+        select_for_plan.order_by.clear();
+        select_for_plan.limit = None;
         let mut builder = LogicalPlanBuilder::new(schema);
-        // Convert Select to a Stmt for the builder
-        let stmt = ast::Stmt::Select(select.clone());
+        let stmt = ast::Stmt::Select(select_for_plan);
         let logical_plan = builder.build_statement(&stmt)?;
 
         // Compile the logical plan to a DBSP circuit with the storage roots
@@ -555,6 +565,26 @@ impl IncrementalView {
             &mut qualified_table_names,
             &mut table_conditions,
         )?;
+
+        // Matview-on-matview restriction: an upstream matview that uses
+        // ORDER BY or LIMIT is stored in a different btree shape (index vs
+        // table) and may have its row count truncated by LIMIT. Until we
+        // make the downstream IVM input adapter cursor-aware (so it sees
+        // the LIMIT-applied, sort-ordered rows the same way the user does),
+        // refuse the chain at DDL time. ORDER BY is also restricted because
+        // raw btree iteration over an upstream index page would crash a
+        // table cursor.
+        for ref_table in &referenced_tables {
+            if let Some(upstream_arc) = schema.get_materialized_view(&ref_table.name) {
+                let upstream = upstream_arc.lock();
+                if !upstream.order_by.is_empty() || upstream.limit.is_some() {
+                    return Err(LimboError::ParseError(format!(
+                        "matview-on-matview is not yet supported when the upstream view uses ORDER BY or LIMIT (view '{}')",
+                        ref_table.name
+                    )));
+                }
+            }
+        }
 
         Self::new_with_order_by(
             name,
@@ -674,10 +704,9 @@ impl IncrementalView {
         // Validate ORDER BY columns
         let mut order_columns = Vec::new();
         for sc in &select.order_by {
-            let col_idx = resolve_sorted_column_to_index(sc, num_output_cols)
-                .map_err(|msg| LimboError::ParseError(format!(
-                    "ORDER BY in materialized view: {msg}"
-                )))?;
+            let col_idx = resolve_sorted_column_to_index(sc, num_output_cols).map_err(|msg| {
+                LimboError::ParseError(format!("ORDER BY in materialized view: {msg}"))
+            })?;
             let sort_order = sc.order.unwrap_or(ast::SortOrder::Asc);
             order_columns.push((col_idx, sort_order, sc.nulls));
         }
@@ -695,12 +724,18 @@ impl IncrementalView {
                     "LIMIT must be a constant integer in materialized views".to_string(),
                 )
             })?;
-            if limit_val < 0 {
+            // SQLite-compat: `LIMIT -1` means "unlimited" (legacy sentinel).
+            // Other negatives are rejected with a message that names the rule.
+            if limit_val == -1 {
+                None
+            } else if limit_val < 0 {
                 return Err(LimboError::ParseError(
-                    "LIMIT must be non-negative in materialized views".to_string(),
+                    "LIMIT must be non-negative or -1 (unlimited) in materialized views"
+                        .to_string(),
                 ));
+            } else {
+                Some(limit_val)
             }
-            Some(limit_val)
         } else {
             None
         };
@@ -712,7 +747,12 @@ impl IncrementalView {
             ));
         }
 
-        Ok((MatviewOrderBy { columns: order_columns }, limit))
+        Ok((
+            MatviewOrderBy {
+                columns: order_columns,
+            },
+            limit,
+        ))
     }
 
     /// Reset the populate state so the view can be repopulated (used by REFRESH).
@@ -3584,10 +3624,28 @@ fn resolve_sorted_column_to_index(
 }
 
 /// Extract a constant integer from a parser expression, if it's a numeric literal.
+///
+/// Negative integer literals come through as `Unary(Negative, Literal::Numeric(N))`
+/// rather than a single signed literal — handle that explicitly so callers can
+/// see e.g. `-1` for the SQLite-compat "unlimited" LIMIT sentinel.
 fn extract_integer_literal(expr: &ast::Expr) -> Option<i64> {
-    use turso_parser::ast::Expr;
+    use turso_parser::ast::{Expr, UnaryOperator};
     match expr {
         Expr::Literal(ast::Literal::Numeric(val)) => val.parse::<i64>().ok(),
+        Expr::Unary(UnaryOperator::Negative, inner) => {
+            if let Expr::Literal(ast::Literal::Numeric(val)) = inner.as_ref() {
+                val.parse::<i64>().ok().and_then(i64::checked_neg)
+            } else {
+                None
+            }
+        }
+        Expr::Unary(UnaryOperator::Positive, inner) => {
+            if let Expr::Literal(ast::Literal::Numeric(val)) = inner.as_ref() {
+                val.parse::<i64>().ok()
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

@@ -95,6 +95,10 @@ const AGG_FUNC_MAX: i64 = 4;
 const AGG_FUNC_COUNT_DISTINCT: i64 = 5;
 const AGG_FUNC_SUM_DISTINCT: i64 = 6;
 const AGG_FUNC_AVG_DISTINCT: i64 = 7;
+const AGG_FUNC_GROUP_CONCAT: i64 = 8;
+const AGG_FUNC_GROUP_CONCAT_DISTINCT: i64 = 9;
+const AGG_FUNC_JSON_GROUP_ARRAY: i64 = 10;
+const AGG_FUNC_JSON_GROUP_ARRAY_DISTINCT: i64 = 11;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggregateFunction {
@@ -106,6 +110,12 @@ pub enum AggregateFunction {
     AvgDistinct(usize),   // AVG(DISTINCT column_index)
     Min(usize),           // Column index
     Max(usize),           // Column index
+    // GROUP_CONCAT and JSON_GROUP_ARRAY maintain a per-group multiset of values
+    // serialized inline in the aggregate state blob. See module docs for details.
+    GroupConcat { col: usize, separator: String },
+    GroupConcatDistinct { col: usize, separator: String },
+    JsonGroupArray(usize),
+    JsonGroupArrayDistinct(usize),
 }
 
 impl Display for AggregateFunction {
@@ -119,6 +129,16 @@ impl Display for AggregateFunction {
             AggregateFunction::AvgDistinct(idx) => write!(f, "AVG(DISTINCT col{idx})"),
             AggregateFunction::Min(idx) => write!(f, "MIN(col{idx})"),
             AggregateFunction::Max(idx) => write!(f, "MAX(col{idx})"),
+            AggregateFunction::GroupConcat { col, separator } => {
+                write!(f, "GROUP_CONCAT(col{col}, {separator:?})")
+            }
+            AggregateFunction::GroupConcatDistinct { col, separator } => {
+                write!(f, "GROUP_CONCAT(DISTINCT col{col}, {separator:?})")
+            }
+            AggregateFunction::JsonGroupArray(idx) => write!(f, "JSON_GROUP_ARRAY(col{idx})"),
+            AggregateFunction::JsonGroupArrayDistinct(idx) => {
+                write!(f, "JSON_GROUP_ARRAY(DISTINCT col{idx})")
+            }
         }
     }
 }
@@ -174,6 +194,32 @@ impl AggregateFunction {
             AggregateFunction::Max(idx) => {
                 vec![
                     Value::Numeric(Numeric::Integer(AGG_FUNC_MAX)),
+                    Value::from_i64(*idx as i64),
+                ]
+            }
+            AggregateFunction::GroupConcat { col, separator } => {
+                vec![
+                    Value::Numeric(Numeric::Integer(AGG_FUNC_GROUP_CONCAT)),
+                    Value::from_i64(*col as i64),
+                    Value::build_text(separator.clone()),
+                ]
+            }
+            AggregateFunction::GroupConcatDistinct { col, separator } => {
+                vec![
+                    Value::Numeric(Numeric::Integer(AGG_FUNC_GROUP_CONCAT_DISTINCT)),
+                    Value::from_i64(*col as i64),
+                    Value::build_text(separator.clone()),
+                ]
+            }
+            AggregateFunction::JsonGroupArray(idx) => {
+                vec![
+                    Value::Numeric(Numeric::Integer(AGG_FUNC_JSON_GROUP_ARRAY)),
+                    Value::from_i64(*idx as i64),
+                ]
+            }
+            AggregateFunction::JsonGroupArrayDistinct(idx) => {
+                vec![
+                    Value::Numeric(Numeric::Integer(AGG_FUNC_JSON_GROUP_ARRAY_DISTINCT)),
                     Value::from_i64(*idx as i64),
                 ]
             }
@@ -290,6 +336,67 @@ impl AggregateFunction {
                     )));
                 }
             }
+            Value::Numeric(Numeric::Integer(code))
+                if *code == AGG_FUNC_GROUP_CONCAT || *code == AGG_FUNC_GROUP_CONCAT_DISTINCT =>
+            {
+                let is_distinct = *code == AGG_FUNC_GROUP_CONCAT_DISTINCT;
+                *cursor += 1;
+                let idx = values.get(*cursor).ok_or_else(|| {
+                    LimboError::InternalError("Missing GROUP_CONCAT column index".into())
+                })?;
+                let col_idx = if let Value::Numeric(Numeric::Integer(idx)) = idx {
+                    *cursor += 1;
+                    *idx as usize
+                } else {
+                    return Err(LimboError::InternalError(format!(
+                        "Expected Integer for GROUP_CONCAT column index, got {idx:?}"
+                    )));
+                };
+                let sep = values.get(*cursor).ok_or_else(|| {
+                    LimboError::InternalError("Missing GROUP_CONCAT separator".into())
+                })?;
+                let separator = if let Value::Text(t) = sep {
+                    *cursor += 1;
+                    t.as_str().to_string()
+                } else {
+                    return Err(LimboError::InternalError(format!(
+                        "Expected Text for GROUP_CONCAT separator, got {sep:?}"
+                    )));
+                };
+                if is_distinct {
+                    AggregateFunction::GroupConcatDistinct {
+                        col: col_idx,
+                        separator,
+                    }
+                } else {
+                    AggregateFunction::GroupConcat {
+                        col: col_idx,
+                        separator,
+                    }
+                }
+            }
+            Value::Numeric(Numeric::Integer(code))
+                if *code == AGG_FUNC_JSON_GROUP_ARRAY
+                    || *code == AGG_FUNC_JSON_GROUP_ARRAY_DISTINCT =>
+            {
+                let is_distinct = *code == AGG_FUNC_JSON_GROUP_ARRAY_DISTINCT;
+                *cursor += 1;
+                let idx = values.get(*cursor).ok_or_else(|| {
+                    LimboError::InternalError("Missing JSON_GROUP_ARRAY column index".into())
+                })?;
+                if let Value::Numeric(Numeric::Integer(idx)) = idx {
+                    *cursor += 1;
+                    if is_distinct {
+                        AggregateFunction::JsonGroupArrayDistinct(*idx as usize)
+                    } else {
+                        AggregateFunction::JsonGroupArray(*idx as usize)
+                    }
+                } else {
+                    return Err(LimboError::InternalError(format!(
+                        "Expected Integer for JSON_GROUP_ARRAY column index, got {idx:?}"
+                    )));
+                }
+            }
             _ => {
                 return Err(LimboError::InternalError(format!(
                     "Unknown aggregate type code: {type_code:?}"
@@ -314,7 +421,10 @@ impl AggregateFunction {
                     AggFunc::Avg => input_column_idx.map(AggregateFunction::Avg),
                     AggFunc::Min => input_column_idx.map(AggregateFunction::Min),
                     AggFunc::Max => input_column_idx.map(AggregateFunction::Max),
-                    _ => None, // Other aggregate functions not yet supported in DBSP
+                    // GroupConcat / JsonGroupArray require constructor metadata
+                    // (separator / distinct) that this function cannot synthesize.
+                    // The compiler builds these directly via dedicated arms.
+                    _ => None,
                 }
             }
             _ => None, // Not an aggregate function
@@ -480,6 +590,15 @@ pub struct AggregateState {
     // (column_index, value) -> weight
     // Populated during FetchKey for values mentioned in the delta
     pub(crate) distinct_value_weights: HashMap<(usize, HashableRow), i64>,
+
+    // Per-group multiset of values for GROUP_CONCAT (BTreeMap for stable iteration).
+    // column_index -> { value -> multiplicity }.
+    // Both DISTINCT and non-DISTINCT GROUP_CONCAT share this map; emission diverges.
+    pub group_concat_states: HashMap<usize, BTreeMap<Value, i64>>,
+
+    // Per-group multiset of values for JSON_GROUP_ARRAY.
+    // Both DISTINCT and non-DISTINCT variants share this map; emission diverges.
+    pub json_array_states: HashMap<usize, BTreeMap<Value, i64>>,
 }
 
 impl AggregateEvalState {
@@ -620,7 +739,7 @@ impl AggregateEvalState {
                         // Process the fetched state
                         if let Some(state) = state {
                             let mut old_row = group_key.clone();
-                            old_row.extend(state.to_values(&operator.aggregates));
+                            old_row.extend(state.to_values(&operator.aggregates)?);
                             old_values.insert(group_key_str.clone(), old_row);
                             existing_groups.insert(group_key_str.clone(), state);
                             // Track that this group exists in storage
@@ -796,6 +915,30 @@ impl AggregateState {
                         values.push(max_val.clone());
                     } else {
                         values.push(Value::from_i64(0)); // No value
+                    }
+                }
+                AggregateFunction::GroupConcat { col, .. }
+                | AggregateFunction::GroupConcatDistinct { col, .. } => {
+                    let multiset = self.group_concat_states.get(col);
+                    let len = multiset.map_or(0, |m| m.len());
+                    values.push(Value::from_i64(len as i64));
+                    if let Some(m) = multiset {
+                        for (val, count) in m {
+                            values.push(val.clone());
+                            values.push(Value::from_i64(*count));
+                        }
+                    }
+                }
+                AggregateFunction::JsonGroupArray(col)
+                | AggregateFunction::JsonGroupArrayDistinct(col) => {
+                    let multiset = self.json_array_states.get(col);
+                    let len = multiset.map_or(0, |m| m.len());
+                    values.push(Value::from_i64(len as i64));
+                    if let Some(m) = multiset {
+                        for (val, count) in m {
+                            values.push(val.clone());
+                            values.push(Value::from_i64(*count));
+                        }
                     }
                 }
             }
@@ -995,6 +1138,86 @@ impl AggregateState {
                         )));
                     }
                 }
+                AggregateFunction::GroupConcat { col, .. }
+                | AggregateFunction::GroupConcatDistinct { col, .. } => {
+                    let len = values.get(cursor).ok_or_else(|| {
+                        LimboError::InternalError("Missing GROUP_CONCAT multiset length".into())
+                    })?;
+                    let len = match len {
+                        Value::Numeric(Numeric::Integer(n)) if *n >= 0 => *n as usize,
+                        _ => {
+                            return Err(LimboError::InternalError(format!(
+                                "Expected non-negative Integer for GROUP_CONCAT multiset length, got {len:?}"
+                            )))
+                        }
+                    };
+                    cursor += 1;
+                    let map = state.group_concat_states.entry(col).or_default();
+                    for _ in 0..len {
+                        let val = values
+                            .get(cursor)
+                            .ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "Missing GROUP_CONCAT multiset value".into(),
+                                )
+                            })?
+                            .clone();
+                        cursor += 1;
+                        let count = values.get(cursor).ok_or_else(|| {
+                            LimboError::InternalError("Missing GROUP_CONCAT multiset count".into())
+                        })?;
+                        let count = match count {
+                            Value::Numeric(Numeric::Integer(n)) => *n,
+                            _ => return Err(LimboError::InternalError(format!(
+                                "Expected Integer for GROUP_CONCAT multiset count, got {count:?}"
+                            ))),
+                        };
+                        cursor += 1;
+                        map.insert(val, count);
+                    }
+                }
+                AggregateFunction::JsonGroupArray(col)
+                | AggregateFunction::JsonGroupArrayDistinct(col) => {
+                    let len = values.get(cursor).ok_or_else(|| {
+                        LimboError::InternalError("Missing JSON_GROUP_ARRAY multiset length".into())
+                    })?;
+                    let len = match len {
+                        Value::Numeric(Numeric::Integer(n)) if *n >= 0 => *n as usize,
+                        _ => {
+                            return Err(LimboError::InternalError(format!(
+                                "Expected non-negative Integer for JSON_GROUP_ARRAY multiset length, got {len:?}"
+                            )))
+                        }
+                    };
+                    cursor += 1;
+                    let map = state.json_array_states.entry(col).or_default();
+                    for _ in 0..len {
+                        let val = values
+                            .get(cursor)
+                            .ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "Missing JSON_GROUP_ARRAY multiset value".into(),
+                                )
+                            })?
+                            .clone();
+                        cursor += 1;
+                        let count = values.get(cursor).ok_or_else(|| {
+                            LimboError::InternalError(
+                                "Missing JSON_GROUP_ARRAY multiset count".into(),
+                            )
+                        })?;
+                        let count = match count {
+                            Value::Numeric(Numeric::Integer(n)) => *n,
+                            _ => {
+                                return Err(LimboError::InternalError(format!(
+                                    "Expected Integer for JSON_GROUP_ARRAY multiset count, got {count:?}"
+                                )))
+                            }
+                        };
+                        cursor += 1;
+                        map.insert(val, count);
+                    }
+                }
             }
         }
 
@@ -1179,6 +1402,42 @@ impl AggregateState {
                     // This ensures correctness for incremental computation at the cost of
                     // additional I/O for MIN/MAX operations.
                 }
+                AggregateFunction::GroupConcat { col, .. }
+                | AggregateFunction::GroupConcatDistinct { col, .. } => {
+                    if let Some(val) = values.get(*col) {
+                        // group_concat skips NULL inputs (matches SQLite scalar behavior).
+                        if !matches!(val, Value::Null) {
+                            let map = self.group_concat_states.entry(*col).or_default();
+                            let entry = map.entry(val.clone()).or_insert(0);
+                            *entry += weight as i64;
+                            assert!(
+                                *entry >= 0,
+                                "group_concat multiset went negative for col {col} val {val:?} \
+                                 — delta consolidation invariant violated"
+                            );
+                            if *entry == 0 {
+                                map.remove(val);
+                            }
+                        }
+                    }
+                }
+                AggregateFunction::JsonGroupArray(col)
+                | AggregateFunction::JsonGroupArrayDistinct(col) => {
+                    if let Some(val) = values.get(*col) {
+                        // json_group_array INCLUDES NULL inputs (matches SQLite scalar behavior).
+                        let map = self.json_array_states.entry(*col).or_default();
+                        let entry = map.entry(val.clone()).or_insert(0);
+                        *entry += weight as i64;
+                        assert!(
+                            *entry >= 0,
+                            "json_group_array multiset went negative for col {col} val {val:?} \
+                             — delta consolidation invariant violated"
+                        );
+                        if *entry == 0 {
+                            map.remove(val);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1193,7 +1452,7 @@ impl AggregateState {
     /// - After DELETE 30.5: SUM(10, 20) = 30 (SQLite returns INTEGER, but we only know the sum is 30.0)
     ///
     /// Therefore, we always return REAL for SUM operations.
-    pub fn to_values(&self, aggregates: &[AggregateFunction]) -> Vec<Value> {
+    pub fn to_values(&self, aggregates: &[AggregateFunction]) -> Result<Vec<Value>> {
         let mut result = Vec::new();
 
         for agg in aggregates {
@@ -1246,10 +1505,82 @@ impl AggregateState {
                     // Return the MAX value from our state
                     result.push(self.maxs.get(col_idx).cloned().unwrap_or(Value::Null));
                 }
+                AggregateFunction::GroupConcat { col, separator } => {
+                    match self.group_concat_states.get(col) {
+                        Some(m) if !m.is_empty() => {
+                            let mut buf = String::new();
+                            let mut first = true;
+                            for (val, count) in m {
+                                for _ in 0..*count {
+                                    if !first {
+                                        buf.push_str(separator);
+                                    }
+                                    buf.push_str(&val.to_string());
+                                    first = false;
+                                }
+                            }
+                            result.push(Value::build_text(buf));
+                        }
+                        _ => result.push(Value::Null),
+                    }
+                }
+                AggregateFunction::GroupConcatDistinct { col, separator } => {
+                    match self.group_concat_states.get(col) {
+                        Some(m) if !m.is_empty() => {
+                            let mut buf = String::new();
+                            let mut first = true;
+                            // count > 0 is guaranteed by remove-on-zero in apply_delta.
+                            for val in m.keys() {
+                                if !first {
+                                    buf.push_str(separator);
+                                }
+                                buf.push_str(&val.to_string());
+                                first = false;
+                            }
+                            result.push(Value::build_text(buf));
+                        }
+                        _ => result.push(Value::Null),
+                    }
+                }
+                #[cfg(feature = "json")]
+                AggregateFunction::JsonGroupArray(col) => {
+                    use crate::json::{convert_dbtype_to_raw_jsonb, json_from_raw_bytes_agg};
+                    // Element-type byte; finalize_unsafe rewrites the header.
+                    let mut blob: Vec<u8> = vec![11];
+                    if let Some(multiset) = self.json_array_states.get(col) {
+                        for (val, count) in multiset {
+                            let raw = convert_dbtype_to_raw_jsonb(val)?;
+                            for _ in 0..*count {
+                                blob.extend_from_slice(&raw);
+                            }
+                        }
+                    }
+                    result.push(json_from_raw_bytes_agg(&blob, false)?);
+                }
+                #[cfg(feature = "json")]
+                AggregateFunction::JsonGroupArrayDistinct(col) => {
+                    use crate::json::{convert_dbtype_to_raw_jsonb, json_from_raw_bytes_agg};
+                    let mut blob: Vec<u8> = vec![11];
+                    if let Some(multiset) = self.json_array_states.get(col) {
+                        for val in multiset.keys() {
+                            blob.extend_from_slice(&convert_dbtype_to_raw_jsonb(val)?);
+                        }
+                    }
+                    result.push(json_from_raw_bytes_agg(&blob, false)?);
+                }
+                #[cfg(not(feature = "json"))]
+                AggregateFunction::JsonGroupArray(_)
+                | AggregateFunction::JsonGroupArrayDistinct(_) => {
+                    debug_assert!(
+                        false,
+                        "json feature disabled but JsonGroupArray reached emission"
+                    );
+                    result.push(Value::Null);
+                }
             }
         }
 
-        result
+        Ok(result)
     }
 }
 
@@ -1623,7 +1954,7 @@ impl AggregateOperator {
                 if state.count > 0 {
                     // Build output row: group_by columns + aggregate values
                     let mut output_values = group_key.clone();
-                    let aggregate_values = state.to_values(&self.aggregates);
+                    let aggregate_values = state.to_values(&self.aggregates)?;
                     output_values.extend(aggregate_values);
 
                     let output_row = HashableRow::new(result_key, output_values.clone());

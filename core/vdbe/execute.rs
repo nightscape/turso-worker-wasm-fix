@@ -13551,10 +13551,31 @@ pub fn op_count(
         insn
     );
 
-    let count = {
-        let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "Count");
-        let cursor = cursor.as_btree_mut();
-        return_if_io!(cursor.count())
+    // Materialized-view cursors must NOT use the underlying btree's
+    // fast-count: that bypasses both LIMIT enforcement and the in-tx
+    // uncommitted-overlay merge. Walk the cursor instead so COUNT(*)
+    // matches what `SELECT *` would emit.
+    let count: usize = {
+        let cursor = state.get_cursor(*cursor_id);
+        if let Cursor::MaterializedView(mv_cursor) = cursor {
+            return_if_io!(mv_cursor.rewind());
+            let mut n: usize = 0;
+            if mv_cursor.is_valid()? {
+                n += 1;
+                loop {
+                    let advanced = return_if_io!(mv_cursor.next());
+                    if !advanced {
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "Count");
+            let cursor = cursor.as_btree_mut();
+            return_if_io!(cursor.count())
+        }
     };
 
     state.registers[*target_reg].set_int(count as i64);

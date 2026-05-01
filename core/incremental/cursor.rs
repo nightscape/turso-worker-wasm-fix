@@ -84,6 +84,15 @@ pub struct MaterializedViewCursor {
     is_index_organized: bool,
     /// Cached copy of the matview's ORDER BY metadata. Empty for non-ORDER-BY views.
     order_by: super::view::MatviewOrderBy,
+
+    /// In-tx materialized snapshot for ORDER BY views with a non-empty
+    /// uncommitted overlay. Populated lazily by `materialize_index_snapshot`
+    /// and consumed by `rewind`/`next`. Each entry is `(rowid, logical_values)`,
+    /// in composite-key sort order. None means we should walk the btree directly
+    /// (autocommit / empty overlay path).
+    sorted_index_snapshot: Option<Vec<(i64, Vec<Value>)>>,
+    /// Position into `sorted_index_snapshot` for the current iteration.
+    sorted_index_pos: usize,
 }
 
 impl MaterializedViewCursor {
@@ -118,6 +127,8 @@ impl MaterializedViewCursor {
             rows_returned: 0,
             is_index_organized,
             order_by,
+            sorted_index_snapshot: None,
+            sorted_index_pos: 0,
         })
     }
 
@@ -152,10 +163,103 @@ impl MaterializedViewCursor {
             &mut self.execute_state,
             &self.conn,
         ));
+        drop(view_guard);
 
         self.uncommitted = RowKeyZSet::from_delta(&processed_delta);
         self.full_result_mode = is_full_result;
         self.last_tx_state_len = current_len;
+        // Snapshot is now stale; the next read for an ORDER BY view with
+        // overlay will rebuild it.
+        self.sorted_index_snapshot = None;
+        self.sorted_index_pos = 0;
+        Ok(IOResult::Done(()))
+    }
+
+    /// Build the in-tx merged-and-sorted snapshot for an ORDER BY view.
+    ///
+    /// Walks the entire btree, sums weights with the uncommitted overlay
+    /// keyed by `HashableRow` (rowid + values), filters to positive weights,
+    /// and sorts by composite key using the matview's `IndexInfo.key_info`.
+    ///
+    /// Slice-1 implementation: O(committed_rows) memory. Future optimization
+    /// (Slice 4) can stream-merge instead. Skipped entirely when the overlay
+    /// is empty — in that case the cursor walks the btree directly.
+    ///
+    /// In `full_result_mode` (recursive-CTE matviews under uncommitted reads)
+    /// the overlay IS the full result; the btree is ignored to avoid double
+    /// counting. The `select_stmt.to_string()` re-execution in
+    /// `view::execute_with_uncommitted` already applied the matview's ORDER
+    /// BY and LIMIT, so we just sort defensively and let the cursor emit.
+    fn materialize_index_snapshot(&mut self) -> Result<IOResult<()>> {
+        use rustc_hash::FxHashMap as HashMap;
+        use std::cmp::Ordering;
+
+        let mut zset: HashMap<HashableRow, isize> = HashMap::default();
+
+        if !self.full_result_mode {
+            // Walk the entire btree; insert each row into the weighted map.
+            return_if_io!(self.btree_cursor.rewind());
+            loop {
+                let entry = return_if_io!(self.read_btree_delta_entry());
+                if entry.is_empty() {
+                    break;
+                }
+                for (row, w) in entry {
+                    *zset.entry(row).or_insert(0) += w;
+                }
+                return_if_io!(self.btree_cursor.next());
+            }
+        }
+
+        // Layer the overlay on top.
+        for (row, w) in self.uncommitted.iter() {
+            *zset.entry(row.clone()).or_insert(0) += w;
+        }
+
+        // Filter to positive weights and explode multiset entries (weight > 1)
+        // into individual rows.
+        let mut rows: Vec<(HashableRow, isize)> =
+            zset.into_iter().filter(|(_, w)| *w > 0).collect();
+
+        // Sort by composite key using the synthetic IndexInfo's comparators.
+        let index_info = self.order_by.to_index_info();
+        let key_info = &index_info.key_info[..self.order_by.len()];
+        let order_by_cols = &self.order_by.columns;
+        rows.sort_by(|(a_row, _), (b_row, _)| {
+            // Build comparator inputs: just the sort columns, in user-specified order.
+            for (i, (logical_pos, _, _)) in order_by_cols.iter().enumerate() {
+                let av = a_row
+                    .values
+                    .get(*logical_pos)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let bv = b_row
+                    .values
+                    .get(*logical_pos)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let cmp = crate::types::compare_immutable_single(&av, &bv, key_info[i].collation);
+                if cmp != Ordering::Equal {
+                    let directed = match key_info[i].sort_order {
+                        turso_parser::ast::SortOrder::Asc => cmp,
+                        turso_parser::ast::SortOrder::Desc => cmp.reverse(),
+                    };
+                    return directed;
+                }
+            }
+            // Tiebreak by rowid (always ASC, matches the synthetic IndexInfo).
+            a_row.rowid.cmp(&b_row.rowid)
+        });
+
+        // Materialize: expand multiset weights and store (rowid, values).
+        let mut snapshot = Vec::with_capacity(rows.len());
+        for (row, w) in rows {
+            for _ in 0..w {
+                snapshot.push((row.rowid, row.values.clone()));
+            }
+        }
+        self.sorted_index_snapshot = Some(snapshot);
+        self.sorted_index_pos = 0;
         Ok(IOResult::Done(()))
     }
 
@@ -382,6 +486,15 @@ impl MaterializedViewCursor {
         // Ensure transaction changes are computed
         return_if_io!(self.ensure_tx_changes_computed());
 
+        // ORDER BY views are stored in an index btree keyed by composite
+        // (sort_cols + rowid). Rowid-keyed seeks against them don't make
+        // sense — bail clearly so a buggy planner emission surfaces.
+        if self.is_index_organized {
+            return Err(LimboError::ParseError(
+                "Rowid-keyed seek is not supported on materialized views with ORDER BY".to_string(),
+            ));
+        }
+
         let target_rowid = match &key {
             SeekKey::TableRowId(rowid) => *rowid,
             SeekKey::IndexKey(_) => {
@@ -395,13 +508,27 @@ impl MaterializedViewCursor {
     }
 
     pub fn next(&mut self) -> Result<IOResult<bool>> {
+        // LIMIT is enforced at the cursor: stop after `limit` rows have been
+        // emitted. `full_result_mode` already has LIMIT baked into its SQL
+        // string (see `view::execute_with_uncommitted` for recursive CTEs),
+        // so we don't apply it twice.
+        if !self.full_result_mode {
+            if let Some(limit) = self.limit {
+                if self.rows_returned >= limit {
+                    self.current_row = None;
+                    return Ok(IOResult::Done(false));
+                }
+            }
+        }
         // ORDER BY (index-organized) views walk the btree in composite-key
-        // order via the underlying btree's `next()`. Slice-0 implementation
-        // does NOT merge with the uncommitted overlay — in-transaction reads
-        // of ORDER BY views will only see committed data. (Slice 1 wires up
-        // the overlay merging with composite-key ordering.)
+        // order. With a non-empty uncommitted overlay we consume from a
+        // pre-materialized snapshot; otherwise stream the btree directly.
         if self.is_index_organized {
-            return self.next_index_organized();
+            let advanced = return_if_io!(self.next_index_organized());
+            if advanced {
+                self.rows_returned += 1;
+            }
+            return Ok(IOResult::Done(advanced));
         }
 
         // If there's a pending seek operation (due to IO), complete it first.
@@ -427,9 +554,19 @@ impl MaterializedViewCursor {
         Ok(IOResult::Done(result == SeekResult::Found))
     }
 
-    /// Slice-0 cursor advance for ORDER BY views: walks the index btree in
-    /// composite-key order, no uncommitted-overlay merging.
+    /// Cursor advance for ORDER BY views.
+    /// - With overlay: consume from the materialized snapshot.
+    /// - Without overlay: walk the btree in composite-key order.
     fn next_index_organized(&mut self) -> Result<IOResult<bool>> {
+        if let Some(snapshot) = &self.sorted_index_snapshot {
+            if self.sorted_index_pos >= snapshot.len() {
+                self.current_row = None;
+                return Ok(IOResult::Done(false));
+            }
+            self.current_row = Some(snapshot[self.sorted_index_pos].clone());
+            self.sorted_index_pos += 1;
+            return Ok(IOResult::Done(true));
+        }
         return_if_io!(self.btree_cursor.next());
         let entry = return_if_io!(self.read_btree_delta_entry());
         if let Some((row, _weight)) = entry.into_iter().next() {
@@ -456,20 +593,51 @@ impl MaterializedViewCursor {
     }
 
     pub fn rewind(&mut self) -> Result<IOResult<()>> {
+        // Reset LIMIT counter; rewind is a fresh iteration.
+        self.rows_returned = 0;
+
         if self.is_index_organized {
-            // Slice 0: walk the index btree directly, no overlay merging.
-            return_if_io!(self.btree_cursor.rewind());
-            let entry = return_if_io!(self.read_btree_delta_entry());
-            self.current_row = entry
-                .into_iter()
-                .next()
-                .map(|(row, _)| (row.rowid, row.values));
-            return Ok(IOResult::Done(()));
+            return_if_io!(self.ensure_tx_changes_computed());
+            if !self.uncommitted.is_empty() {
+                // In-tx with overlay: materialize merged sorted snapshot.
+                if self.sorted_index_snapshot.is_none() {
+                    return_if_io!(self.materialize_index_snapshot());
+                }
+                self.sorted_index_pos = 0;
+                self.current_row = self
+                    .sorted_index_snapshot
+                    .as_ref()
+                    .and_then(|s| s.first().cloned());
+                if self.current_row.is_some() {
+                    self.sorted_index_pos = 1;
+                }
+            } else {
+                // Autocommit / empty overlay: walk the btree directly.
+                return_if_io!(self.btree_cursor.rewind());
+                let entry = return_if_io!(self.read_btree_delta_entry());
+                self.current_row = entry
+                    .into_iter()
+                    .next()
+                    .map(|(row, _)| (row.rowid, row.values));
+            }
+        } else {
+            return_if_io!(self.ensure_tx_changes_computed());
+            // Seek GT from i64::MIN to find the first row using internal do_seek
+            let _result = return_if_io!(self.do_seek(i64::MIN, SeekOp::GT));
         }
 
-        return_if_io!(self.ensure_tx_changes_computed());
-        // Seek GT from i64::MIN to find the first row using internal do_seek
-        let _result = return_if_io!(self.do_seek(i64::MIN, SeekOp::GT));
+        // Apply LIMIT to the first row (LIMIT 0 → no rows; LIMIT >0 → consume one).
+        if !self.full_result_mode {
+            if let Some(limit) = self.limit {
+                if limit <= 0 {
+                    self.current_row = None;
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
+        if self.current_row.is_some() {
+            self.rows_returned = 1;
+        }
         Ok(IOResult::Done(()))
     }
 

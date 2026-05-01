@@ -183,9 +183,13 @@ impl WriteRowView {
 #[derive(Debug)]
 pub enum WriteRowViewIndex {
     /// Seek for an existing row by composite key (eq_only=true).
-    GetRecord { sought: bool },
+    GetRecord {
+        sought: bool,
+    },
     /// Existing row found, weight will be decremented or removed.
-    Deleting { sought: bool },
+    Deleting {
+        sought: bool,
+    },
     /// New or updated row will be inserted.
     Inserting {
         sought: bool,
@@ -228,7 +232,8 @@ impl WriteRowViewIndex {
                     if !*sought {
                         *self = WriteRowViewIndex::GetRecord { sought: true };
                     }
-                    let res = return_if_io!(cursor.seek(seek_key.clone(), SeekOp::GE { eq_only: true }));
+                    let res =
+                        return_if_io!(cursor.seek(seek_key.clone(), SeekOp::GE { eq_only: true }));
                     match res {
                         SeekResult::Found => {
                             let existing_record = return_if_io!(cursor.record());
@@ -263,7 +268,8 @@ impl WriteRowViewIndex {
                                 // Replace the last value (weight) with final_weight
                                 let last_idx = vals.len() - 1;
                                 vals[last_idx] = Value::from_i64(final_weight as i64);
-                                let new_full_record = ImmutableRecord::from_values(&vals, vals.len());
+                                let new_full_record =
+                                    ImmutableRecord::from_values(&vals, vals.len());
                                 *self = WriteRowViewIndex::Inserting {
                                     sought: false,
                                     final_weight,
@@ -1203,17 +1209,18 @@ impl DbspCircuit {
                                     nc,
                                 ))
                             } else {
-                                Box::new(BTreeCursor::new_table(
-                                    pager.clone(),
-                                    main_data_root,
-                                    nc,
-                                ))
+                                Box::new(BTreeCursor::new_table(pager.clone(), main_data_root, nc))
                             };
                         }
 
                         if is_index {
-                            let (composite_seek_key, full_record) =
-                                Self::build_composite_keys(&row.values, row.rowid, nc, &view_order_by.columns, weight);
+                            let (composite_seek_key, full_record) = Self::build_composite_keys(
+                                &row.values,
+                                row.rowid,
+                                nc,
+                                &view_order_by.columns,
+                                weight,
+                            );
                             return_and_restore_if_io!(
                                 &mut self.commit_state,
                                 state,
@@ -1253,11 +1260,7 @@ impl DbspCircuit {
                                 nc,
                             ))
                         } else {
-                            Box::new(BTreeCursor::new_table(
-                                pager.clone(),
-                                main_data_root,
-                                nc,
-                            ))
+                            Box::new(BTreeCursor::new_table(pager.clone(), main_data_root, nc))
                         };
                         let view_cursor = std::mem::replace(view_cursor, placeholder);
 
@@ -1286,7 +1289,11 @@ impl DbspCircuit {
         row_values: &[Value],
         rowid: i64,
         num_output_columns: usize,
-        order_by_columns: &[(usize, turso_parser::ast::SortOrder, Option<turso_parser::ast::NullsOrder>)],
+        order_by_columns: &[(
+            usize,
+            turso_parser::ast::SortOrder,
+            Option<turso_parser::ast::NullsOrder>,
+        )],
         weight: isize,
     ) -> (ImmutableRecord, ImmutableRecord) {
         let num_sort_cols = order_by_columns.len();
@@ -2308,6 +2315,74 @@ impl DbspCompiler {
                                         "Only column references are supported in MAX for incremental views".to_string()
                                     ));
                                 }
+                            }
+                            AggFunc::GroupConcat | AggFunc::StringAgg => {
+                                if args.is_empty() {
+                                    return Err(LimboError::ParseError(
+                                        "group_concat requires an argument".to_string()
+                                    ));
+                                }
+                                let col_idx = if let LogicalExpr::Column(col) = &args[0] {
+                                    let (idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| LimboError::ParseError(
+                                            format!("group_concat column '{}' not found in input", col.name)
+                                        ))?;
+                                    idx
+                                } else {
+                                    return Err(LimboError::ParseError(
+                                        "Only column references are supported in aggregate functions for incremental views".to_string()
+                                    ));
+                                };
+                                let separator = match args.get(1) {
+                                    None => ",".to_string(),
+                                    Some(LogicalExpr::Literal(crate::Value::Text(t))) => {
+                                        t.as_str().to_string()
+                                    }
+                                    Some(LogicalExpr::Literal(crate::Value::Null)) => {
+                                        return Err(LimboError::ParseError(
+                                            "group_concat separator must be a non-NULL string literal in incremental views".to_string()
+                                        ));
+                                    }
+                                    Some(_) => {
+                                        return Err(LimboError::ParseError(
+                                            "group_concat separator must be a string literal in incremental views".to_string()
+                                        ));
+                                    }
+                                };
+                                aggregate_functions.push(if *distinct {
+                                    AggregateFunction::GroupConcatDistinct { col: col_idx, separator }
+                                } else {
+                                    AggregateFunction::GroupConcat { col: col_idx, separator }
+                                });
+                            }
+                            #[cfg(feature = "json")]
+                            AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
+                                if args.is_empty() {
+                                    return Err(LimboError::ParseError(
+                                        "json_group_array requires an argument".to_string()
+                                    ));
+                                }
+                                let col_idx = if let LogicalExpr::Column(col) = &args[0] {
+                                    let (idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| LimboError::ParseError(
+                                            format!("json_group_array column '{}' not found in input", col.name)
+                                        ))?;
+                                    idx
+                                } else {
+                                    return Err(LimboError::ParseError(
+                                        "Only column references are supported in aggregate functions for incremental views".to_string()
+                                    ));
+                                };
+                                aggregate_functions.push(if *distinct {
+                                    AggregateFunction::JsonGroupArrayDistinct(col_idx)
+                                } else {
+                                    AggregateFunction::JsonGroupArray(col_idx)
+                                });
+                            }
+                            AggFunc::ArrayAgg => {
+                                return Err(LimboError::ParseError(
+                                    "array_agg is not supported in incremental views; use json_group_array instead".to_string()
+                                ));
                             }
                             _ => {
                                 return Err(LimboError::ParseError(
@@ -3850,9 +3925,15 @@ mod tests {
                     let mut builder = LogicalPlanBuilder::new(&schema);
                     let logical_plan = builder.build_statement(&stmt).unwrap();
                     (
-                        DbspCompiler::new(main_root_page, dbsp_state_page, dbsp_state_index_page, crate::incremental::view::MatviewOrderBy::default(), None)
-                            .compile(&logical_plan)
-                            .unwrap(),
+                        DbspCompiler::new(
+                            main_root_page,
+                            dbsp_state_page,
+                            dbsp_state_index_page,
+                            crate::incremental::view::MatviewOrderBy::default(),
+                            None,
+                        )
+                        .compile(&logical_plan)
+                        .unwrap(),
                         pager,
                     )
                 }
