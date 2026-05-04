@@ -1810,11 +1810,17 @@ impl Schema {
                             .accumulators
                             .take()
                             .expect("accumulators must be initialized in Init phase");
+                        let known_matview_names: HashSet<String> = acc
+                            .materialized_view_info
+                            .keys()
+                            .map(|n| normalize_ident(n))
+                            .collect();
                         self.populate_indices(
                             syms,
                             acc.from_sql_indexes,
                             acc.automatic_indices,
                             mv_cursor.is_some(),
+                            &known_matview_names,
                         )?;
                         // Foreign tables before matviews — matviews may reference foreign tables
                         for (name, sql) in acc.deferred_foreign_tables {
@@ -1901,18 +1907,28 @@ impl Schema {
         from_sql_indexes: Vec<UnparsedFromSqlIndex>,
         automatic_indices: HashMap<String, Vec<(String, i64)>>,
         mvcc_enabled: bool,
+        known_matview_names: &HashSet<String>,
     ) -> Result<()> {
         for unparsed_sql_from_index in from_sql_indexes {
-            let table = self
-                .get_btree_table(&unparsed_sql_from_index.table_name)
-                .ok_or_else(|| {
-                    LimboError::Corrupt(format!(
-                        "sqlite_schema contains index for missing table '{}': rootpage={} sql={}",
-                        unparsed_sql_from_index.table_name,
-                        unparsed_sql_from_index.root_page,
-                        unparsed_sql_from_index.sql
-                    ))
-                })?;
+            let table_name = &unparsed_sql_from_index.table_name;
+            let Some(table) = self.get_btree_table(table_name) else {
+                let normalized = self.normalize_table_lookup_name(table_name);
+                let hint = if known_matview_names.contains(&normalized)
+                    || self.incremental_views.contains_key(&normalized)
+                {
+                    format!(
+                        " — '{table_name}' is a materialized view, not a regular table; \
+                         indexes cannot be created on materialized views"
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(LimboError::ParseError(format!(
+                    "Index references unknown table '{table_name}'{hint}. \
+                     The schema row in sqlite_master is stale or corrupt. SQL: {}",
+                    unparsed_sql_from_index.sql,
+                )));
+            };
             let index = Index::from_sql(
                 syms,
                 &unparsed_sql_from_index.sql,
@@ -1930,12 +1946,19 @@ impl Schema {
             // The SQL statement parser enforces that the column definitions come first, and compounds are defined after that,
             // e.g. CREATE TABLE t (a, b, UNIQUE(a, b)), and you can't do something like CREATE TABLE t (a, b, UNIQUE(a, b), c);
             // Hence, we can process the singles first (unique_set.columns.len() == 1), and then the compounds (unique_set.columns.len() > 1).
-            let table = self.get_btree_table(&automatic_index.0).ok_or_else(|| {
-                LimboError::Corrupt(format!(
-                    "sqlite_schema contains automatic index for missing table '{}': indexes={:?}",
-                    automatic_index.0, automatic_index.1
-                ))
-            })?;
+            let Some(table) = self.get_btree_table(&automatic_index.0) else {
+                let normalized = self.normalize_table_lookup_name(&automatic_index.0);
+                let hint = if self.incremental_views.contains_key(&normalized) {
+                    " — it is a materialized view, not a regular table"
+                } else {
+                    ""
+                };
+                return Err(LimboError::ParseError(format!(
+                    "Automatic index references unknown table '{}'{hint}. \
+                     The schema row in sqlite_master is stale or corrupt.",
+                    automatic_index.0,
+                )));
+            };
             let mut automatic_indexes = automatic_index.1;
             automatic_indexes.reverse(); // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
 

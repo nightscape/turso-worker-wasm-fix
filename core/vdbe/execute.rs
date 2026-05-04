@@ -12372,11 +12372,16 @@ fn op_parse_schema_step(
                 let mv_store = stmt.mv_store();
                 let syms = conn.syms.read();
 
+                let known_matview_names: rustc_hash::FxHashSet<String> = materialized_view_info
+                    .keys()
+                    .map(|n| crate::util::normalize_ident(n))
+                    .collect();
                 let res1 = schema.populate_indices(
                     &syms,
                     from_sql_indexes,
                     automatic_indices,
                     mv_store.is_some(),
+                    &known_matview_names,
                 );
                 for (name, sql) in deferred_foreign_tables {
                     schema.populate_foreign_table(&name, &sql, &syms)?;

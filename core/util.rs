@@ -251,14 +251,20 @@ pub fn parse_schema_rows(
         .take()
         .expect("ParseSchemaRowsState not initialized");
     let has_mv_store = inner.rows.mv_store().is_some();
+    let known_matview_names: std::collections::HashSet<String> = inner
+        .materialized_view_info
+        .keys()
+        .map(|n| normalize_ident(n))
+        .collect();
     schema.populate_indices(
         syms,
         inner.from_sql_indexes,
         inner.automatic_indices,
         has_mv_store,
+        &known_matview_names,
     )?;
     // Process deferred foreign tables before matviews — matviews may reference foreign tables
-    for (name, sql) in deferred_foreign_tables {
+    for (name, sql) in inner.deferred_foreign_tables {
         schema.populate_foreign_table(&name, &sql, syms)?;
     }
 

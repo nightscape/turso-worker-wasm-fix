@@ -7330,11 +7330,16 @@ impl<Clock: LogicalClock> MvStore<Clock> {
                 &mut deferred_foreign_tables,
             )?;
         }
+        let known_matview_names: HashSet<String> = materialized_view_info
+            .keys()
+            .map(|n| crate::util::normalize_ident(n))
+            .collect();
         fresh.populate_indices(
             &syms,
             from_sql_indexes,
             automatic_indices,
             mv_store.is_some(),
+            &known_matview_names,
         )?;
         // Foreign tables before matviews — matviews may reference foreign tables
         for (name, sql) in deferred_foreign_tables {

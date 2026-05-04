@@ -2441,7 +2441,17 @@ impl Connection {
                 }
             }
 
-            match schema.populate_indices(&syms, from_sql_indexes, automatic_indices, false) {
+            let known_matview_names: rustc_hash::FxHashSet<String> = materialized_view_info
+                .keys()
+                .map(|n| crate::util::normalize_ident(n))
+                .collect();
+            match schema.populate_indices(
+                &syms,
+                from_sql_indexes,
+                automatic_indices,
+                false,
+                &known_matview_names,
+            ) {
                 Ok(()) => {}
                 Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
