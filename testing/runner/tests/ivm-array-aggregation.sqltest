@@ -432,3 +432,22 @@ expect {
     1|["a"]
     2|[null]
 }
+
+# 27b. FILTER variant of test 27: skip synthetic LEFT JOIN NULLs so the
+#      tags column for unmatched parents reads `'[]'` (the holon-required
+#      semantics). See ivm-aggregate-filter.sqltest for full FILTER coverage.
+test array-agg-left-join-filtered {
+    CREATE TABLE parent_27b (pid INTEGER PRIMARY KEY);
+    CREATE TABLE edge_27b (pid INT, tag TEXT);
+    INSERT INTO parent_27b VALUES (1),(2);
+    INSERT INTO edge_27b VALUES (1,'a');
+    CREATE MATERIALIZED VIEW hydrated_27b AS
+        SELECT p.pid, json_group_array(e.tag) FILTER (WHERE e.tag IS NOT NULL) AS tags
+        FROM parent_27b p LEFT JOIN edge_27b e ON p.pid = e.pid
+        GROUP BY p.pid;
+    SELECT pid, tags FROM hydrated_27b ORDER BY pid;
+}
+expect {
+    1|["a"]
+    2|[]
+}

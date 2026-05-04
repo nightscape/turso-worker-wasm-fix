@@ -13,7 +13,7 @@ use crate::{Result, Value};
 use std::cmp::Ordering;
 
 /// Filter predicate for filtering rows
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FilterPredicate {
     /// Column = value (using column index)
     Equals { column_idx: usize, value: Value },
@@ -75,7 +75,14 @@ impl FilterOperator {
     }
 
     pub fn evaluate_predicate(&self, values: &[Value]) -> bool {
-        match &self.predicate {
+        Self::evaluate_static(&self.predicate, values)
+    }
+
+    /// Evaluate a `FilterPredicate` against a row's values without
+    /// instantiating a `FilterOperator`. Used by `AggregateOperator`'s
+    /// per-row, per-aggregate FILTER gate.
+    pub fn evaluate_static(predicate: &FilterPredicate, values: &[Value]) -> bool {
+        match predicate {
             FilterPredicate::None => true,
             FilterPredicate::Equals { column_idx, value } => {
                 let v = &values[*column_idx];
@@ -104,14 +111,10 @@ impl FilterOperator {
                 !matches!(v, Value::Null) && v.cmp(value) != Ordering::Greater
             }
             FilterPredicate::And(left, right) => {
-                let left_filter = FilterOperator::new((**left).clone());
-                let right_filter = FilterOperator::new((**right).clone());
-                left_filter.evaluate_predicate(values) && right_filter.evaluate_predicate(values)
+                Self::evaluate_static(left, values) && Self::evaluate_static(right, values)
             }
             FilterPredicate::Or(left, right) => {
-                let left_filter = FilterOperator::new((**left).clone());
-                let right_filter = FilterOperator::new((**right).clone());
-                left_filter.evaluate_predicate(values) || right_filter.evaluate_predicate(values)
+                Self::evaluate_static(left, values) || Self::evaluate_static(right, values)
             }
             FilterPredicate::ColumnEquals {
                 left_idx,

@@ -213,3 +213,125 @@ async fn test_left_join_cross_session_count_state() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// G0 diamond-DAG fix composed with this rev's FILTER aggregation:
+/// dual `LEFT OUTER JOIN` + `json_group_array(...) FILTER (...)` + GROUP BY.
+/// Holon's `bugs/holon_block_hydration_repro.sql` "block:f" repro.
+///
+/// The diamond-DAG memo (DbspCircuit::exec_node_cache) lands in the
+/// LEFT JOIN rev. This test exercises the *full* composition required
+/// by the holon hydration target: the FILTER (WHERE … IS NOT NULL)
+/// suppresses the synthetic NULLs that LEFT JOIN's null-pad inserts,
+/// so empty-on-both rows surface with `'[]'` / `'[]'` instead of
+/// `'[null]'`. Without G0, `block:f` (no tags, no blockers) would be
+/// silently absent.
+#[tokio::test]
+async fn test_left_join_dual_filter_aggregation_holon_shape() -> anyhow::Result<()> {
+    let db = turso::Builder::new_local(":memory:")
+        .experimental_materialized_views(true)
+        .build()
+        .await?;
+    let conn = db.connect()?;
+
+    conn.execute("CREATE TABLE block (id TEXT PRIMARY KEY)", ())
+        .await?;
+    conn.execute("CREATE TABLE block_tags (block_id TEXT, tag TEXT)", ())
+        .await?;
+    conn.execute(
+        "CREATE TABLE task_blockers (blocked_id TEXT, blocker_id TEXT)",
+        (),
+    )
+    .await?;
+
+    // 6 blocks; only some have tags; only some have blockers; `f` has neither.
+    conn.execute(
+        "INSERT INTO block VALUES ('a'),('b'),('c'),('d'),('e'),('f')",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO block_tags VALUES ('a','urgent'),('a','review'),('b','review'),('c','archived')",
+        (),
+    )
+    .await?;
+    conn.execute("INSERT INTO task_blockers VALUES ('d','a'),('e','a')", ())
+        .await?;
+
+    conn.execute(
+        "CREATE MATERIALIZED VIEW block_hydrated AS \
+         SELECT b.id, \
+           COALESCE(json_group_array(bt.tag) FILTER (WHERE bt.tag IS NOT NULL), '[]') AS tags, \
+           COALESCE(json_group_array(tb.blocker_id) FILTER (WHERE tb.blocker_id IS NOT NULL), '[]') AS blocked_by \
+         FROM block b \
+         LEFT OUTER JOIN block_tags    bt ON bt.block_id   = b.id \
+         LEFT OUTER JOIN task_blockers tb ON tb.blocked_id = b.id \
+         GROUP BY b.id",
+        (),
+    )
+    .await?;
+
+    let mut rows = conn
+        .query(
+            "SELECT id, tags, blocked_by FROM block_hydrated ORDER BY id",
+            (),
+        )
+        .await?;
+    let mut got: Vec<(String, String, String)> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id: String = row.get(0)?;
+        let tags: String = row.get(1)?;
+        let blockers: String = row.get(2)?;
+        got.push((id, tags, blockers));
+    }
+
+    assert_eq!(
+        got,
+        vec![
+            (
+                "a".to_string(),
+                "[\"review\",\"urgent\"]".to_string(),
+                "[]".to_string()
+            ),
+            (
+                "b".to_string(),
+                "[\"review\"]".to_string(),
+                "[]".to_string()
+            ),
+            (
+                "c".to_string(),
+                "[\"archived\"]".to_string(),
+                "[]".to_string()
+            ),
+            ("d".to_string(), "[]".to_string(), "[\"a\"]".to_string()),
+            ("e".to_string(), "[]".to_string(), "[\"a\"]".to_string()),
+            ("f".to_string(), "[]".to_string(), "[]".to_string()),
+        ],
+        "block:f (no tags, no blockers) must appear with empty arrays — \
+         missing it is the diamond-DAG regression"
+    );
+
+    // CDC: deleting the last junction entry for an isolated row must
+    // keep the row alive with empty arrays.
+    conn.execute("DELETE FROM task_blockers WHERE blocked_id = 'd'", ())
+        .await?;
+
+    let mut rows = conn
+        .query(
+            "SELECT id, tags, blocked_by FROM block_hydrated WHERE id = 'd'",
+            (),
+        )
+        .await?;
+    let row = rows
+        .next()
+        .await?
+        .expect("block:d must still be present after DELETE");
+    let id: String = row.get(0)?;
+    let tags: String = row.get(1)?;
+    let blockers: String = row.get(2)?;
+    assert_eq!(
+        (id, tags, blockers),
+        ("d".to_string(), "[]".to_string(), "[]".to_string()),
+        "after DELETE of last task_blocker, block:d must still appear with empty arrays"
+    );
+
+    Ok(())
+}

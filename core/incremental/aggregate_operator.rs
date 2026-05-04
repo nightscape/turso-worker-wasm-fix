@@ -3,6 +3,7 @@
 use crate::function::{AggFunc, Func};
 use crate::incremental::dbsp::Hash128;
 use crate::incremental::dbsp::{Delta, DeltaPair, HashableRow};
+use crate::incremental::filter_operator::{FilterOperator, FilterPredicate};
 use crate::incremental::operator::{
     generate_storage_id, ComputationTracker, DbspStateCursors, EvalState, IncrementalOperator,
 };
@@ -566,6 +567,11 @@ pub struct AggregateOperator {
     pub column_min_max: HashMap<usize, AggColumnInfo>,
     // Set of column indices that have distinct aggregates
     pub distinct_columns: ColumnMask,
+    // Optional FILTER predicate per aggregate, parallel to `aggregates`.
+    // None = no filter (always include); Some(p) = include only when p evaluates true.
+    // Filter expressions are NOT persisted — they are reconstructed from the
+    // matview SQL on reopen via the same path as `aggregates` itself.
+    pub aggregate_filters: Vec<Option<FilterPredicate>>,
     tracker: Option<Arc<Mutex<ComputationTracker>>>,
 
     // State machine for commit operation
@@ -1298,9 +1304,20 @@ impl AggregateState {
         aggregates: &[AggregateFunction],
         _column_names: &[String], // No longer needed
         distinct_transitions: &HashMap<usize, DistinctTransition>,
+        aggregate_filters: &[Option<FilterPredicate>],
     ) -> Result<()> {
-        // Update COUNT
+        // Update COUNT.
+        // FILTER intentionally does NOT gate this. `self.count` tracks group
+        // existence — i.e. "did any input row contribute to this group?" —
+        // independently of any per-aggregate filter. Group suppression
+        // (`if state.count > 0`) continues to use the unfiltered count.
         self.count += weight as i64;
+
+        debug_assert_eq!(
+            aggregate_filters.len(),
+            aggregates.len(),
+            "aggregate_filters length must match aggregates length in apply_delta"
+        );
 
         // Track which columns have had their distinct counts/sums updated
         // This prevents double-counting when multiple distinct aggregates
@@ -1309,7 +1326,17 @@ impl AggregateState {
         let mut processed_sums = ColumnMask::default();
 
         // Update distinct aggregate state
-        for agg in aggregates {
+        for (idx, agg) in aggregates.iter().enumerate() {
+            // Per-aggregate FILTER predicate, if any. Skip per-aggregate state
+            // updates when the predicate rejects this row. v1 only allows
+            // FILTER on Sum/Avg/GroupConcat/JsonGroupArray (compile-time
+            // rejection in core/incremental/compiler.rs ensures other
+            // variants always have None here), so the gate only matters for
+            // those four arms below.
+            let filter_passes = match aggregate_filters.get(idx).and_then(|f| f.as_ref()) {
+                Some(p) => FilterOperator::evaluate_static(p, values),
+                None => true,
+            };
             match agg {
                 AggregateFunction::Count => {
                     // Already handled above
@@ -1364,25 +1391,29 @@ impl AggregateState {
                     }
                 }
                 AggregateFunction::Sum(col_idx) => {
-                    if let Some(val) = values.get(*col_idx) {
-                        let num_val = match val {
-                            Value::Numeric(Numeric::Integer(i)) => *i as f64,
-                            Value::Numeric(Numeric::Float(f)) => f64::from(*f),
-                            _ => 0.0,
-                        };
-                        *self.sums.entry(*col_idx).or_insert(0.0) += num_val * weight as f64;
+                    if filter_passes {
+                        if let Some(val) = values.get(*col_idx) {
+                            let num_val = match val {
+                                Value::Numeric(Numeric::Integer(i)) => *i as f64,
+                                Value::Numeric(Numeric::Float(f)) => f64::from(*f),
+                                _ => 0.0,
+                            };
+                            *self.sums.entry(*col_idx).or_insert(0.0) += num_val * weight as f64;
+                        }
                     }
                 }
                 AggregateFunction::Avg(col_idx) => {
-                    if let Some(val) = values.get(*col_idx) {
-                        let num_val = match val {
-                            Value::Numeric(Numeric::Integer(i)) => *i as f64,
-                            Value::Numeric(Numeric::Float(f)) => f64::from(*f),
-                            _ => 0.0,
-                        };
-                        let (sum, count) = self.avgs.entry(*col_idx).or_insert((0.0, 0));
-                        *sum += num_val * weight as f64;
-                        *count += weight as i64;
+                    if filter_passes {
+                        if let Some(val) = values.get(*col_idx) {
+                            let num_val = match val {
+                                Value::Numeric(Numeric::Integer(i)) => *i as f64,
+                                Value::Numeric(Numeric::Float(f)) => f64::from(*f),
+                                _ => 0.0,
+                            };
+                            let (sum, count) = self.avgs.entry(*col_idx).or_insert((0.0, 0));
+                            *sum += num_val * weight as f64;
+                            *count += weight as i64;
+                        }
                     }
                 }
                 AggregateFunction::Min(_col_name) | AggregateFunction::Max(_col_name) => {
@@ -1413,37 +1444,41 @@ impl AggregateState {
                 }
                 AggregateFunction::GroupConcat { col, .. }
                 | AggregateFunction::GroupConcatDistinct { col, .. } => {
-                    if let Some(val) = values.get(*col) {
-                        // group_concat skips NULL inputs (matches SQLite scalar behavior).
-                        if !matches!(val, Value::Null) {
-                            let map = self.group_concat_states.entry(*col).or_default();
-                            let entry = map.entry(val.clone()).or_insert(0);
-                            *entry += weight as i64;
-                            assert!(
-                                *entry >= 0,
-                                "group_concat multiset went negative for col {col} val {val:?} \
-                                 — delta consolidation invariant violated"
-                            );
-                            if *entry == 0 {
-                                map.remove(val);
+                    if filter_passes {
+                        if let Some(val) = values.get(*col) {
+                            // group_concat skips NULL inputs (matches SQLite scalar behavior).
+                            if !matches!(val, Value::Null) {
+                                let map = self.group_concat_states.entry(*col).or_default();
+                                let entry = map.entry(val.clone()).or_insert(0);
+                                *entry += weight as i64;
+                                assert!(
+                                    *entry >= 0,
+                                    "group_concat multiset went negative for col {col} val {val:?} \
+                                     — delta consolidation invariant violated"
+                                );
+                                if *entry == 0 {
+                                    map.remove(val);
+                                }
                             }
                         }
                     }
                 }
                 AggregateFunction::JsonGroupArray(col)
                 | AggregateFunction::JsonGroupArrayDistinct(col) => {
-                    if let Some(val) = values.get(*col) {
-                        // json_group_array INCLUDES NULL inputs (matches SQLite scalar behavior).
-                        let map = self.json_array_states.entry(*col).or_default();
-                        let entry = map.entry(val.clone()).or_insert(0);
-                        *entry += weight as i64;
-                        assert!(
-                            *entry >= 0,
-                            "json_group_array multiset went negative for col {col} val {val:?} \
-                             — delta consolidation invariant violated"
-                        );
-                        if *entry == 0 {
-                            map.remove(val);
+                    if filter_passes {
+                        if let Some(val) = values.get(*col) {
+                            // json_group_array INCLUDES NULL inputs (matches SQLite scalar behavior).
+                            let map = self.json_array_states.entry(*col).or_default();
+                            let entry = map.entry(val.clone()).or_insert(0);
+                            *entry += weight as i64;
+                            assert!(
+                                *entry >= 0,
+                                "json_group_array multiset went negative for col {col} val {val:?} \
+                                 — delta consolidation invariant violated"
+                            );
+                            if *entry == 0 {
+                                map.remove(val);
+                            }
                         }
                     }
                 }
@@ -1475,8 +1510,15 @@ impl AggregateState {
                     result.push(Value::from_i64(count));
                 }
                 AggregateFunction::Sum(col_idx) => {
-                    let sum = self.sums.get(col_idx).copied().unwrap_or(0.0);
-                    result.push(Value::from_f64(sum));
+                    // SQL semantics: SUM over zero rows returns NULL (not 0).
+                    // Without FILTER this branch is unreachable today (the
+                    // group is suppressed when count == 0). With FILTER, a
+                    // group can exist with no rows contributing to this sum,
+                    // so we must distinguish "no entry" from "entry == 0.0".
+                    match self.sums.get(col_idx) {
+                        Some(sum) => result.push(Value::from_f64(*sum)),
+                        None => result.push(Value::Null),
+                    }
                 }
                 AggregateFunction::SumDistinct(col_idx) => {
                     // Return the computed SUM(DISTINCT)
@@ -1689,10 +1731,25 @@ impl AggregateOperator {
         group_by: Vec<usize>,
         aggregates: Vec<AggregateFunction>,
         input_column_names: Vec<String>,
+        aggregate_filters: Vec<Option<FilterPredicate>>,
     ) -> Result<Self> {
         // Precompute flags for runtime efficiency
         // Plain DISTINCT is indicated by empty aggregates vector
         let is_distinct_only = aggregates.is_empty();
+        // `aggregate_filters` is a parallel vec, one per aggregate. As a
+        // convenience for callers (and existing tests) that don't use FILTER
+        // at all, an empty `aggregate_filters` is interpreted as "all None"
+        // and expanded here. Otherwise lengths must match exactly.
+        let aggregate_filters = if aggregate_filters.is_empty() {
+            vec![None; aggregates.len()]
+        } else {
+            assert_eq!(
+                aggregate_filters.len(),
+                aggregates.len(),
+                "aggregate_filters length must match aggregates length"
+            );
+            aggregate_filters
+        };
 
         // Build map of column indices to their MIN/MAX info
         let mut column_min_max = HashMap::default();
@@ -1766,6 +1823,7 @@ impl AggregateOperator {
             input_column_names,
             column_min_max,
             distinct_columns,
+            aggregate_filters,
             tracker: None,
             commit_state: AggregateCommitState::Idle,
             is_distinct_only,
@@ -1906,6 +1964,7 @@ impl AggregateOperator {
                 &self.aggregates,
                 &self.input_column_names,
                 &distinct_transitions,
+                &self.aggregate_filters,
             )?;
         }
 

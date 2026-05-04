@@ -170,6 +170,13 @@ impl PropTestBackend {
             profile.create_materialized_view_weight = 8;
             profile.drop_materialized_view_weight = 2;
             profile.reopen_database_weight = 2;
+            // Matviews cannot reference attached databases, so any table
+            // created in `temp.*` or `aux.*` is dead weight (and the
+            // table-tracking divergence between Turso and SQLite for
+            // those schemas eats most of the iteration budget). Restrict
+            // CREATE TABLE to the main schema in matview mode.
+            profile.create_table.extra.target_schemas =
+                sql_gen_prop::SchemaTargetProfile::main_only();
         }
 
         Self {

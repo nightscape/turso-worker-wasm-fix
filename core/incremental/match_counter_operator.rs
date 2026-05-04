@@ -364,6 +364,44 @@ fn deserialize_l_row(blob: &[u8]) -> Result<HashableRow> {
     Ok(HashableRow::new(rowid, values))
 }
 
+/// Pull `EmitRTransitions` payload back out of `*outer` after a successful
+/// I/O. Caller must have just placed an `EmitRTransitions` value there
+/// before the read; otherwise this panics.
+fn take_emit_r_transitions(state: &mut EvalState) -> (DeltaPair, Delta, Vec<AffectedKey>, usize) {
+    match std::mem::replace(state, EvalState::Uninitialized) {
+        EvalState::MatchCounter(boxed) => match *boxed {
+            MatchCounterEvalState::EmitRTransitions {
+                deltas,
+                output,
+                affected_keys,
+                key_idx,
+                ..
+            } => (deltas, output, affected_keys, key_idx),
+            _ => unreachable!("take_emit_r_transitions: expected EmitRTransitions"),
+        },
+        _ => unreachable!("take_emit_r_transitions: expected MatchCounter"),
+    }
+}
+
+/// Same as `take_emit_r_transitions` but for `ProcessLDelta`.
+fn take_process_l_delta(
+    state: &mut EvalState,
+) -> (DeltaPair, Delta, HashMap<Hash128, isize>, usize) {
+    match std::mem::replace(state, EvalState::Uninitialized) {
+        EvalState::MatchCounter(boxed) => match *boxed {
+            MatchCounterEvalState::ProcessLDelta {
+                deltas,
+                output,
+                right_count_deltas,
+                l_idx,
+                ..
+            } => (deltas, output, right_count_deltas, l_idx),
+            _ => unreachable!("take_process_l_delta: expected ProcessLDelta"),
+        },
+        _ => unreachable!("take_process_l_delta: expected MatchCounter"),
+    }
+}
+
 impl MatchCounterOperator {
     /// Drive eval. Reads pre-state from btree as needed; emits null-pad delta.
     fn eval_internal(
@@ -440,9 +478,9 @@ impl MatchCounterOperator {
             }
             MatchCounterEvalState::EmitRTransitions {
                 deltas,
-                mut output,
-                mut affected_keys,
-                mut key_idx,
+                output,
+                affected_keys,
+                key_idx,
                 sub,
             } => {
                 // Done with all keys → transition to Phase C.
@@ -480,8 +518,24 @@ impl MatchCounterOperator {
                         Ok(IOResult::Done(None))
                     }
                     RKeyScan::ReadingRCount { .. } => {
+                        // Save in-progress state to *outer BEFORE the I/O so
+                        // a yield resumes here on re-entry. Without this,
+                        // *outer stays Uninitialized (the parent loop's
+                        // `mem::replace` cleared it) and the next eval cycle
+                        // panics on the Uninitialized arm.
+                        *outer = EvalState::MatchCounter(Box::new(
+                            MatchCounterEvalState::EmitRTransitions {
+                                deltas,
+                                output,
+                                affected_keys,
+                                key_idx,
+                                sub: Box::new(RKeyScan::ReadingRCount { sought: true }),
+                            },
+                        ));
                         let c_pre =
                             return_if_io!(read_r_count(r_storage_id, join_key_hash, cursors));
+                        let (deltas, output, mut affected_keys, mut key_idx) =
+                            take_emit_r_transitions(outer);
                         let c_post = c_pre + delta_count;
                         affected_keys[key_idx].c_pre = Some(c_pre);
 
@@ -527,6 +581,20 @@ impl MatchCounterOperator {
                         emit_weight,
                         last_l_hash,
                     } => {
+                        // Save in-progress state before the read so an I/O
+                        // yield resumes the same scan position.
+                        *outer = EvalState::MatchCounter(Box::new(
+                            MatchCounterEvalState::EmitRTransitions {
+                                deltas,
+                                output,
+                                affected_keys,
+                                key_idx,
+                                sub: Box::new(RKeyScan::ScanningL {
+                                    emit_weight,
+                                    last_l_hash,
+                                }),
+                            },
+                        ));
                         // Read next L row matching this join key.
                         let scan = return_if_io!(read_next_join_row(
                             lp_storage_id,
@@ -534,6 +602,8 @@ impl MatchCounterOperator {
                             last_l_hash,
                             cursors
                         ));
+                        let (deltas, mut output, affected_keys, mut key_idx) =
+                            take_emit_r_transitions(outer);
                         match scan {
                             None => {
                                 // No more L rows for this key — advance.
@@ -578,7 +648,7 @@ impl MatchCounterOperator {
                 deltas,
                 mut output,
                 right_count_deltas,
-                mut l_idx,
+                l_idx,
                 sub,
             } => {
                 if l_idx >= deltas.left.changes.len() {
@@ -609,12 +679,24 @@ impl MatchCounterOperator {
                         Ok(IOResult::Done(None))
                     }
                     LRowResolve::ReadingLPre { .. } => {
+                        // Save in-progress state before the read.
+                        *outer = EvalState::MatchCounter(Box::new(
+                            MatchCounterEvalState::ProcessLDelta {
+                                deltas,
+                                output,
+                                right_count_deltas,
+                                l_idx,
+                                sub: Box::new(LRowResolve::ReadingLPre { sought: true }),
+                            },
+                        ));
                         let l_pre_weight = return_if_io!(read_l_presence(
                             lp_storage_id,
                             l_key_hash,
                             l_row_hash,
                             cursors
                         ));
+                        let (deltas, output, right_count_deltas, l_idx) =
+                            take_process_l_delta(outer);
                         *outer = EvalState::MatchCounter(Box::new(
                             MatchCounterEvalState::ProcessLDelta {
                                 deltas,
@@ -630,7 +712,22 @@ impl MatchCounterOperator {
                         Ok(IOResult::Done(None))
                     }
                     LRowResolve::ReadingRCount { l_pre_weight, .. } => {
+                        // Save in-progress state before the read.
+                        *outer = EvalState::MatchCounter(Box::new(
+                            MatchCounterEvalState::ProcessLDelta {
+                                deltas,
+                                output,
+                                right_count_deltas,
+                                l_idx,
+                                sub: Box::new(LRowResolve::ReadingRCount {
+                                    sought: true,
+                                    l_pre_weight,
+                                }),
+                            },
+                        ));
                         let c_pre = return_if_io!(read_r_count(r_storage_id, l_key_hash, cursors));
+                        let (deltas, mut output, right_count_deltas, mut l_idx) =
+                            take_process_l_delta(outer);
                         let dr = right_count_deltas.get(&l_key_hash).copied().unwrap_or(0);
                         let c_post = c_pre + dr;
                         // Existence is "weight > 0" in multiset semantics.

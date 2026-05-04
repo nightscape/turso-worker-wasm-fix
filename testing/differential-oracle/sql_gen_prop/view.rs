@@ -109,6 +109,17 @@ enum ViewSelectKind {
     Aggregate,
     /// SELECT t1.col, t2.col FROM t1 JOIN t2 ON t1.pk = t2.fk
     Join,
+    /// SELECT t1.col, t2.col FROM t1 LEFT JOIN t2 ON t1.pk = t2.fk
+    /// Exercises MatchCounterOperator (the antijoin half of the LEFT JOIN).
+    LeftJoin,
+    /// SELECT t1.col, ta.col, tb.col FROM t1
+    ///   LEFT JOIN ta ON t1.pk = ta.fk
+    ///   LEFT JOIN tb ON t1.pk = tb.fk
+    /// Mirrors holon's `block` matview shape: a single L table with two
+    /// independent LEFT JOINs to junction tables. Each LEFT JOIN spawns its
+    /// own MatchCounterOperator, doubling the chance of an I/O-yielding read
+    /// in a single commit.
+    DualLeftJoin,
     /// SELECT t1.* FROM t1 JOIN t2 ON t1.pk = t2.fk WHERE t2.col IS NOT NULL
     QualifiedStarJoin,
     /// SELECT c0, c1 FROM t1 UNION ALL SELECT c0, c1 FROM t2
@@ -184,6 +195,8 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
             ];
             if has_multiple_sources {
                 kinds.push(Just(ViewSelectKind::Join));
+                kinds.push(Just(ViewSelectKind::LeftJoin));
+                kinds.push(Just(ViewSelectKind::DualLeftJoin));
                 kinds.push(Just(ViewSelectKind::QualifiedStarJoin));
                 kinds.push(Just(ViewSelectKind::UnionAll));
                 kinds.push(Just(ViewSelectKind::UnionAllJoin));
@@ -328,6 +341,99 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                                 vec![t1_col_def, t2_col_def],
                             ))
                         })
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::LeftJoin => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table.clone();
+                    proptest::sample::select(all)
+                        .prop_filter_map("need different table for left join", move |t2| {
+                            if t2.name == t1.name {
+                                return None;
+                            }
+                            let t1_col = t1.columns.first()?.name.clone();
+                            let t2_col = t2.columns.first()?.name.clone();
+                            let t1_name = t1.qualified_name();
+                            let t2_name = t2.qualified_name();
+                            let t1_col_def = t1.columns.first()?.clone();
+                            let t2_col_def = t2.columns.first()?.clone();
+                            // ColumnDef defaults to nullable; RHS of LEFT JOIN
+                            // is always nullable so the default is correct.
+                            Some((
+                                format!(
+                                    "SELECT {t1_name}.{t1_col} AS lcol, {t2_name}.{t2_col} AS rcol \
+                                     FROM {t1_name} LEFT JOIN {t2_name} ON {t1_name}.{t1_col} = {t2_name}.{t2_col}"
+                                ),
+                                vec![
+                                    ColumnDef::new("lcol", t1_col_def.data_type.clone()),
+                                    ColumnDef::new("rcol", t2_col_def.data_type.clone()),
+                                ],
+                            ))
+                        })
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::DualLeftJoin => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table.clone();
+                    let all_for_inner = all.clone();
+                    // Pick two distinct R-side tables to LEFT JOIN.
+                    proptest::sample::select(all)
+                        .prop_flat_map(move |ta| {
+                            let all_inner = all_for_inner.clone();
+                            proptest::sample::select(all_inner)
+                                .prop_map(move |tb| (ta.clone(), tb))
+                        })
+                        .prop_filter_map(
+                            "need three distinct tables for dual LEFT JOIN",
+                            move |(ta, tb)| {
+                                if ta.name == t1.name
+                                    || tb.name == t1.name
+                                    || ta.name == tb.name
+                                {
+                                    return None;
+                                }
+                                let t1_col = t1.columns.first()?.name.clone();
+                                let ta_col = ta.columns.first()?.name.clone();
+                                let tb_col = tb.columns.first()?.name.clone();
+                                let t1_name = t1.qualified_name();
+                                let ta_name = ta.qualified_name();
+                                let tb_name = tb.qualified_name();
+                                let t1_col_def = t1.columns.first()?.clone();
+                                let ta_col_def = ta.columns.first()?.clone();
+                                let tb_col_def = tb.columns.first()?.clone();
+                                Some((
+                                    format!(
+                                        "SELECT {t1_name}.{t1_col} AS lcol, \
+                                                {ta_name}.{ta_col} AS acol, \
+                                                {tb_name}.{tb_col} AS bcol \
+                                         FROM {t1_name} \
+                                         LEFT JOIN {ta_name} ON {t1_name}.{t1_col} = {ta_name}.{ta_col} \
+                                         LEFT JOIN {tb_name} ON {t1_name}.{t1_col} = {tb_name}.{tb_col}"
+                                    ),
+                                    vec![
+                                        ColumnDef::new("lcol", t1_col_def.data_type.clone()),
+                                        ColumnDef::new("acol", ta_col_def.data_type.clone()),
+                                        ColumnDef::new("bcol", tb_col_def.data_type.clone()),
+                                    ],
+                                ))
+                            },
+                        )
                         .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
                             materialized,
                             if_not_exists,

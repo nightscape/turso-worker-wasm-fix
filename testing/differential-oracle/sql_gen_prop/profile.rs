@@ -10,7 +10,7 @@ use crate::statement::StatementKind;
 
 // Re-export profiles from their respective modules
 pub use crate::create_index::CreateIndexProfile;
-pub use crate::create_table::CreateTableProfile;
+pub use crate::create_table::{CreateTableProfile, SchemaTargetProfile};
 pub use crate::create_trigger::{CreateTriggerOpWeights, CreateTriggerProfile};
 pub use crate::delete::DeleteProfile;
 pub use crate::expression::{ExpressionProfile, ExtendedExpressionProfile};

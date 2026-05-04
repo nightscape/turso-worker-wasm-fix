@@ -541,6 +541,7 @@ pub enum LogicalExpr {
         fun: AggregateFunction,
         args: Vec<LogicalExpr>,
         distinct: bool,
+        filter: Option<Box<LogicalExpr>>,
     },
     /// Scalar function call
     ScalarFunction { fun: String, args: Vec<LogicalExpr> },
@@ -1570,6 +1571,7 @@ impl<'a> LogicalPlanBuilder<'a> {
                 fun,
                 args,
                 distinct,
+                filter,
             } = agg_expr
             {
                 let mut modified_args = Vec::new();
@@ -1623,11 +1625,39 @@ impl<'a> LogicalPlanBuilder<'a> {
                     }
                 }
 
+                // Auto-lift simple Column references from the FILTER predicate
+                // into the pre-projection. Without this, a filter that
+                // references a column not in any aggregate arg would fail to
+                // resolve when a sibling complex aggregate triggers a
+                // pre-projection. The `filter` itself is passed through
+                // unchanged — `compile_filter_predicate` resolves column refs
+                // against the post-pre-projection schema.
+                if let Some(f) = filter {
+                    let mut filter_cols = Vec::new();
+                    Self::collect_filter_columns(f, &mut filter_cols);
+                    for col_expr in filter_cols {
+                        if !pre_projection_exprs.iter().any(|e| e == &col_expr) {
+                            let col_type = Self::infer_expr_type(&col_expr, input_schema)?;
+                            if let LogicalExpr::Column(col) = &col_expr {
+                                pre_projection_schema.push(ColumnInfo {
+                                    name: col.name.clone(),
+                                    ty: col_type,
+                                    database: None,
+                                    table: col.table.clone(),
+                                    table_alias: None,
+                                });
+                            }
+                            pre_projection_exprs.push(col_expr);
+                        }
+                    }
+                }
+
                 // Create the modified aggregate expression
                 modified_aggr_exprs.push(LogicalExpr::AggregateFunction {
                     fun: fun.clone(),
                     args: modified_args,
                     distinct: *distinct,
+                    filter: filter.clone(),
                 });
             } else {
                 modified_aggr_exprs.push(agg_expr.clone());
@@ -2221,10 +2251,17 @@ impl<'a> LogicalPlanBuilder<'a> {
                         .iter()
                         .map(|e| self.build_expr(e, _schema))
                         .collect::<Result<Vec<_>>>()?;
+                    let filter = filter_over
+                        .filter_clause
+                        .as_deref()
+                        .map(|e| self.build_expr(e, _schema))
+                        .transpose()?
+                        .map(Box::new);
                     Ok(LogicalExpr::AggregateFunction {
                         fun: agg_fun,
                         args: arg_exprs,
                         distinct,
+                        filter,
                     })
                 } else {
                     // Regular scalar function
@@ -2239,15 +2276,33 @@ impl<'a> LogicalPlanBuilder<'a> {
                 }
             }
 
-            ast::Expr::FunctionCallStar { name, .. } => {
-                // Handle COUNT(*) and similar
+            ast::Expr::FunctionCallStar { name, filter_over } => {
+                // Handle COUNT(*) and similar.
+                //
+                // Reject window functions (OVER clause). Pre-existing bug: this arm
+                // previously destructured `name, ..` and silently dropped both
+                // filter_clause AND over_clause, so `count(*) OVER (...)` was
+                // accepted by IVM. Now matches FunctionCall arm behavior.
+                if filter_over.over_clause.is_some() {
+                    return Err(LimboError::ParseError(
+                        "Unsupported expression type: window functions are not yet supported"
+                            .to_string(),
+                    ));
+                }
                 let func_name = Self::name_to_string(name);
                 // FunctionCallStar always has 0 args (it's the * form)
                 if let Some(agg_fun) = Self::parse_aggregate_function(&func_name, 0) {
+                    let filter = filter_over
+                        .filter_clause
+                        .as_deref()
+                        .map(|e| self.build_expr(e, _schema))
+                        .transpose()?
+                        .map(Box::new);
                     Ok(LogicalExpr::AggregateFunction {
                         fun: agg_fun,
                         args: vec![],
                         distinct: false,
+                        filter,
                     })
                 } else if let Ok(Some(func)) =
                     crate::function::Func::resolve_function(&func_name, 0)
@@ -2839,6 +2894,27 @@ impl<'a> LogicalPlanBuilder<'a> {
         }
 
         Ok(Arc::new(LogicalSchema::new(columns)))
+    }
+
+    // Walk a FILTER predicate and collect every simple `Column` reference it
+    // contains. Used by `preprocess_aggregate_expressions` to auto-lift filter
+    // columns into the aggregate's pre-projection.
+    fn collect_filter_columns(expr: &LogicalExpr, out: &mut Vec<LogicalExpr>) {
+        match expr {
+            LogicalExpr::Column(_) => out.push(expr.clone()),
+            LogicalExpr::Literal(_) => {}
+            LogicalExpr::BinaryExpr { left, right, .. } => {
+                Self::collect_filter_columns(left, out);
+                Self::collect_filter_columns(right, out);
+            }
+            LogicalExpr::UnaryExpr { expr, .. } => Self::collect_filter_columns(expr, out),
+            LogicalExpr::IsNull { expr, .. } => Self::collect_filter_columns(expr, out),
+            // Other expression shapes (function calls, CASE, IN, subquery, ...)
+            // are unsupported in v1 FILTER predicates and rejected at compile
+            // time by `compile_filter_predicate`. No need to walk into them
+            // here; the rejection produces a clear error.
+            _ => {}
+        }
     }
 
     // Infer expression type
@@ -4146,6 +4222,7 @@ mod tests {
                                 fun,
                                 args,
                                 distinct,
+                                filter: _,
                             } => {
                                 assert_eq!(*fun, crate::function::AggFunc::Sum, "Should be SUM");
                                 assert!(!distinct, "Should not be DISTINCT");
@@ -4723,6 +4800,7 @@ mod tests {
             fun: AggFunc::Sum,
             args: vec![LogicalExpr::Column(Column::new("amount"))],
             distinct: false,
+            filter: None,
         };
         let stripped = strip_alias(&expr);
         assert_eq!(stripped, &expr);

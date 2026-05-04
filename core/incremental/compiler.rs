@@ -2314,17 +2314,61 @@ impl DbspCompiler {
                     }
                 }
 
-                // Compile aggregate expressions (both DISTINCT and regular)
+                // Compile aggregate expressions (both DISTINCT and regular).
+                // `aggregate_filters` is a parallel vec, one entry per
+                // aggregate, recording the optional FILTER predicate.
                 let mut aggregate_functions = Vec::new();
+                let mut aggregate_filters: Vec<Option<FilterPredicate>> = Vec::new();
                 for expr in &agg.aggr_expr {
                     if let LogicalExpr::AggregateFunction {
                         fun,
                         args,
                         distinct,
+                        filter,
                     } = expr
                     {
                         use crate::function::AggFunc;
                         use crate::incremental::aggregate_operator::AggregateFunction;
+
+                        // v1 limitation: reject FILTER on aggregates whose
+                        // state machinery cannot honour the per-aggregate
+                        // predicate. Two distinct cases:
+                        //
+                        //   (a) Count/Min/Max — `count` tracks group existence
+                        //       and Min/Max are recomputed from the persisted
+                        //       index, neither of which sees `filter_passes`.
+                        //   (b) Count/Sum/Avg DISTINCT — distinct transitions
+                        //       are computed from raw row values in
+                        //       `detect_distinct_transitions`, before the
+                        //       filter is consulted, so a row that fails the
+                        //       filter would still flip distinct counts.
+                        //
+                        // GroupConcat[Distinct] and JsonGroupArray[Distinct]
+                        // *do* honour `filter_passes` in apply_delta (see
+                        // aggregate_operator.rs:1442-1469), so FILTER works
+                        // for those even with DISTINCT. The C1 duplicate-
+                        // column check below still catches divergent-filter
+                        // collisions on the same column.
+                        if filter.is_some() {
+                            let always_unsupported = matches!(
+                                fun,
+                                AggFunc::Count | AggFunc::Count0 | AggFunc::Min | AggFunc::Max
+                            );
+                            let distinct_set_aggregate = *distinct
+                                && !matches!(
+                                    fun,
+                                    AggFunc::JsonGroupArray
+                                        | AggFunc::JsonbGroupArray
+                                        | AggFunc::GroupConcat
+                                        | AggFunc::StringAgg
+                                );
+                            if always_unsupported || distinct_set_aggregate {
+                                return Err(LimboError::ParseError(format!(
+                                    "FILTER not supported with {fun:?}{} in incremental views (v1 limitation)",
+                                    if *distinct { " DISTINCT" } else { "" }
+                                )));
+                            }
+                        }
 
                         match fun {
                             AggFunc::Count | AggFunc::Count0 => {
@@ -2538,10 +2582,72 @@ impl DbspCompiler {
                                 )));
                             }
                         }
+
+                        // Compile FILTER predicate, if present, against the
+                        // aggregate's input schema (post-pre-projection).
+                        // `compile_filter_predicate` rejects predicate shapes
+                        // it doesn't support with a clear error pointing at
+                        // the FILTER clause.
+                        let compiled_filter = if let Some(f) = filter {
+                            Some(
+                                Self::compile_filter_predicate(f, input_schema).map_err(|e| {
+                                    LimboError::ParseError(format!(
+                                        "FILTER expression on aggregate is unsupported: {e}"
+                                    ))
+                                })?,
+                            )
+                        } else {
+                            None
+                        };
+                        aggregate_filters.push(compiled_filter);
                     } else {
                         return Err(LimboError::ParseError(
                             "Expected aggregate function in aggregate expressions".to_string(),
                         ));
+                    }
+                }
+
+                // Reject duplicate column with mismatched filter (C1).
+                // AggregateState is keyed by column index, so two aggregates
+                // over the same column with different filters would silently
+                // overwrite each other's state. Group aggregate indices by
+                // their column index and bail if any group has divergent
+                // filter shapes (None vs Some, or two Somes that differ).
+                debug_assert_eq!(aggregate_functions.len(), aggregate_filters.len());
+                let mut col_to_filter: std::collections::HashMap<
+                    usize,
+                    &Option<FilterPredicate>,
+                > = std::collections::HashMap::new();
+                let agg_col_idx = |af: &crate::incremental::aggregate_operator::AggregateFunction| -> Option<usize> {
+                    use crate::incremental::aggregate_operator::AggregateFunction;
+                    match af {
+                        AggregateFunction::Count => None,
+                        AggregateFunction::CountDistinct(c)
+                        | AggregateFunction::Sum(c)
+                        | AggregateFunction::SumDistinct(c)
+                        | AggregateFunction::Avg(c)
+                        | AggregateFunction::AvgDistinct(c)
+                        | AggregateFunction::Min(c)
+                        | AggregateFunction::Max(c)
+                        | AggregateFunction::JsonGroupArray(c)
+                        | AggregateFunction::JsonGroupArrayDistinct(c) => Some(*c),
+                        AggregateFunction::GroupConcat { col, .. }
+                        | AggregateFunction::GroupConcatDistinct { col, .. } => Some(*col),
+                    }
+                };
+                for (af, filt) in aggregate_functions.iter().zip(aggregate_filters.iter()) {
+                    if let Some(col_idx) = agg_col_idx(af) {
+                        if let Some(existing) = col_to_filter.get(&col_idx) {
+                            if *existing != filt {
+                                return Err(LimboError::ParseError(format!(
+                                    "FILTER on aggregate over column index {col_idx} \
+                                     conflicts with another aggregate over the same column \
+                                     with a different (or no) FILTER (v1 limitation)"
+                                )));
+                            }
+                        } else {
+                            col_to_filter.insert(col_idx, filt);
+                        }
                     }
                 }
 
@@ -2553,6 +2659,7 @@ impl DbspCompiler {
                     group_by_indices.clone(),
                     aggregate_functions.clone(),
                     input_column_names,
+                    aggregate_filters,
                 )?);
 
                 let result_node_id = self.circuit.add_node(
@@ -2838,6 +2945,7 @@ impl DbspCompiler {
                     group_by,
                     vec![], // Empty aggregates indicates plain DISTINCT
                     input_column_names,
+                    vec![], // No FILTERs on plain DISTINCT
                 )?);
 
                 // Add the node to the circuit
@@ -3283,6 +3391,11 @@ impl DbspCompiler {
                 fun,
                 args,
                 distinct,
+                // FILTER is consumed by the IVM aggregate operator at line
+                // ~2257; this AST round-trip is only used by code paths that
+                // operate on the aggregate arg expressions (e.g. projection
+                // pre-compilation), not on the filter.
+                filter: _,
             } => {
                 // Convert aggregate function to AST
                 let ast_args: Result<Vec<_>> = args
@@ -3421,6 +3534,16 @@ impl DbspCompiler {
                     type_name: type_name.clone(),
                 })
             }
+            LogicalExpr::ScalarSubquery(_) => Err(LimboError::ParseError(
+                "Correlated scalar subqueries in materialized view SELECT lists \
+                 are not yet supported by the IVM compiler. Rewrite as a LEFT \
+                 OUTER JOIN with GROUP BY for the same hydrated-row semantics, \
+                 e.g. `(SELECT json_group_array(t.tag) FROM tags t WHERE t.fk = b.id)` \
+                 → `LEFT OUTER JOIN tags t ON t.fk = b.id` + \
+                 `json_group_array(t.tag) FILTER (WHERE t.tag IS NOT NULL)` + \
+                 `GROUP BY b.id`."
+                    .to_string(),
+            )),
             _ => Err(LimboError::ParseError(format!(
                 "Cannot convert LogicalExpr to AST Expr: {expr:?}"
             ))),

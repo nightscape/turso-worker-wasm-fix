@@ -64,7 +64,8 @@ pub use insert::InsertStatement;
 pub use profile::{
     CreateIndexProfile, CreateTableProfile, CreateTriggerProfile, DeleteProfile,
     ExtendedExpressionProfile, ExtendedFunctionProfile, GenerationProfile, InsertProfile,
-    SelectProfile, StatementProfile, UpdateProfile, ValueProfile, WeightedProfile,
+    SchemaTargetProfile, SelectProfile, StatementProfile, UpdateProfile, ValueProfile,
+    WeightedProfile,
 };
 pub use schema::{ColumnDef, DataType, Index, Schema, SchemaBuilder, Table, Trigger, View};
 pub use select::{OrderByItem, OrderDirection, SelectStatement};

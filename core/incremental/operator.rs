@@ -369,7 +369,7 @@ mod tests {
                             assert!(state.count != 0);
                             // Build output row: group_by columns + aggregate values
                             let mut output_values = group_key.clone();
-                            output_values.extend(state.to_values(&agg.aggregates));
+                            output_values.extend(state.to_values(&agg.aggregates).unwrap());
 
                             let group_key_str = AggregateOperator::group_key_to_string(&group_key);
                             let rowid = agg.generate_group_rowid(&group_key_str);
@@ -435,6 +435,7 @@ mod tests {
             vec![],                          // No GROUP BY
             vec![AggregateFunction::Sum(2)], // age is at index 2
             vec!["id".to_string(), "name".to_string(), "age".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -560,6 +561,7 @@ mod tests {
                 "player".to_string(),
                 "score".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -712,6 +714,7 @@ mod tests {
                 "category".to_string(),
                 "price".to_string(),
             ],
+            vec![],
         )
         .unwrap();
         agg.set_tracker(tracker.clone());
@@ -793,6 +796,7 @@ mod tests {
                 "product".to_string(),
                 "amount".to_string(),
             ],
+            vec![],
         )
         .unwrap();
         agg.set_tracker(tracker.clone());
@@ -894,6 +898,7 @@ mod tests {
                 "user_id".to_string(),
                 "amount".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -984,6 +989,7 @@ mod tests {
                 "category".to_string(),
                 "value".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -1088,6 +1094,7 @@ mod tests {
                 "category".to_string(),
                 "value".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -1169,6 +1176,7 @@ mod tests {
             group_by,
             aggregates,
             input_columns,
+            vec![],
         )
         .unwrap();
 
@@ -1260,6 +1268,7 @@ mod tests {
             group_by,
             aggregates,
             input_columns,
+            vec![],
         )
         .unwrap();
 
@@ -1345,6 +1354,7 @@ mod tests {
             group_by,
             aggregates,
             input_columns,
+            vec![],
         )
         .unwrap();
 
@@ -1415,6 +1425,7 @@ mod tests {
             group_by,
             aggregates,
             input_columns,
+            vec![],
         )
         .unwrap();
 
@@ -1659,6 +1670,7 @@ mod tests {
                 "category".to_string(),
                 "amount".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -1826,6 +1838,7 @@ mod tests {
                 AggregateFunction::Sum(1), // value is at index 1
             ],
             vec!["id".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -1906,6 +1919,7 @@ mod tests {
             vec![1], // type is at index 1
             vec![AggregateFunction::Count],
             vec!["id".to_string(), "type".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2024,6 +2038,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2093,6 +2108,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2184,6 +2200,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2275,6 +2292,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2358,6 +2376,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2441,6 +2460,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2537,6 +2557,7 @@ mod tests {
                 "name".to_string(),
                 "price".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -2635,6 +2656,7 @@ mod tests {
                 AggregateFunction::Max(2), // price is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "price".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2712,6 +2734,7 @@ mod tests {
                 AggregateFunction::Max(2), // score is at index 2
             ],
             vec!["id".to_string(), "name".to_string(), "score".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2781,6 +2804,7 @@ mod tests {
                 AggregateFunction::Max(1), // name is at index 1
             ],
             vec!["id".to_string(), "name".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2824,6 +2848,7 @@ mod tests {
                 AggregateFunction::Avg(1), // value is at index 1
             ],
             vec!["id".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -2915,6 +2940,7 @@ mod tests {
                 AggregateFunction::Min(2), // col3 is at index 2
             ],
             vec!["col1".to_string(), "col2".to_string(), "col3".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4119,6 +4145,7 @@ mod tests {
                 "val2".to_string(),
                 "val3".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -4165,6 +4192,7 @@ mod tests {
                 "val2".to_string(),
                 "val3".to_string(),
             ],
+            vec![],
         )
         .unwrap();
 
@@ -4225,6 +4253,7 @@ mod tests {
             vec![0], // group by column 0 (value)
             vec![],  // Empty aggregates for plain DISTINCT
             vec!["value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4282,6 +4311,7 @@ mod tests {
             vec![0, 1], // group by both columns
             vec![],     // Empty aggregates for plain DISTINCT
             vec!["category".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4369,6 +4399,7 @@ mod tests {
             vec![0],
             vec![], // Empty aggregates for plain DISTINCT
             vec!["value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4439,6 +4470,7 @@ mod tests {
             vec![0],
             vec![], // Empty aggregates for plain DISTINCT
             vec!["value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4468,6 +4500,7 @@ mod tests {
             vec![0],
             vec![], // Empty aggregates for plain DISTINCT
             vec!["value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4516,6 +4549,7 @@ mod tests {
             vec![0, 1], // group by category and value
             vec![],     // Empty aggregates for plain DISTINCT
             vec!["category".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4610,6 +4644,7 @@ mod tests {
                 AggregateFunction::AvgDistinct(0),   // AVG(DISTINCT value)
             ],
             vec!["value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4661,6 +4696,7 @@ mod tests {
             vec![], // No GROUP BY
             vec![AggregateFunction::CountDistinct(1)],
             vec!["id".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
@@ -4708,6 +4744,7 @@ mod tests {
             vec![],
             vec![AggregateFunction::SumDistinct(1)],
             vec!["id".to_string(), "value".to_string()],
+            vec![],
         )
         .unwrap();
 
