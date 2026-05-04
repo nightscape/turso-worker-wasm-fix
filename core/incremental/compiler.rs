@@ -11,7 +11,8 @@ use crate::incremental::expr_compiler::CompiledExpression;
 use crate::incremental::literal_operator::LiteralOperator;
 use crate::incremental::operator::{
     create_dbsp_state_index, DbspStateCursors, EvalState, FilterOperator, FilterPredicate,
-    IncrementalOperator, InputOperator, JoinOperator, JoinType, ProjectOperator,
+    IncrementalOperator, InputOperator, JoinOperator, JoinType, MatchCounterOperator,
+    ProjectOperator,
 };
 use crate::incremental::recursive_operator::{RecursiveOperator, RecursiveState};
 use crate::schema::Type;
@@ -107,13 +108,13 @@ impl WriteRowView {
                                 _ => {
                                     return Err(LimboError::InternalError(format!(
                                         "Invalid weight value in storage for key {key:?}"
-                                    )))
+                                    )));
                                 }
                             },
                             None => {
                                 return Err(LimboError::InternalError(format!(
                                     "No weight value found in storage for key {key:?}"
-                                )))
+                                )));
                             }
                         };
 
@@ -150,7 +151,7 @@ impl WriteRowView {
                         _ => {
                             return Err(LimboError::InternalError(
                                 "Expected TableRowId for storage".to_string(),
-                            ))
+                            ));
                         }
                     };
 
@@ -249,13 +250,13 @@ impl WriteRowViewIndex {
                                     _ => {
                                         return Err(LimboError::InternalError(format!(
                                             "Invalid weight value in storage for index key"
-                                        )))
+                                        )));
                                     }
                                 },
                                 None => {
                                     return Err(LimboError::InternalError(format!(
                                         "No weight value found in storage for index key"
-                                    )))
+                                    )));
                                 }
                             };
 
@@ -594,6 +595,12 @@ pub enum DbspOperator {
     Literal { schema: SchemaRef },
     /// Merge operator for combining streams (used in recursive CTEs and UNION)
     Merge { schema: SchemaRef },
+    /// MatchCounter operator (LEFT JOIN's null-padded antijoin half).
+    /// Wired in parallel with a JoinOperator(Inner) and UNION-ALL'd via Merge.
+    MatchCounter {
+        schema: SchemaRef,
+        right_column_count: usize,
+    },
     /// Distinct operator - removes duplicates
     Distinct { schema: SchemaRef },
     /// Recursive operator - container for fixed-point computation
@@ -711,6 +718,24 @@ pub struct DbspCircuit {
     pub order_by: super::view::MatviewOrderBy,
     /// LIMIT clause (None if no LIMIT)
     pub limit: Option<i64>,
+
+    /// Per-circuit-run memo of node outputs.
+    ///
+    /// In a diamond DAG (e.g. dual `LEFT OUTER JOIN`, where the first LJ's
+    /// merge feeds both the second LJ's inner-join and match-counter
+    /// sub-operators), `execute_node` would otherwise visit the shared
+    /// upstream subtree once per consumer. For stateful operators
+    /// (`JoinOperator`, `MatchCounterOperator`, `AggregateOperator`)
+    /// `commit` mutates btree state, so the second visit observes the
+    /// first visit's writes and returns a *different* delta — leaving
+    /// downstream consumers with inconsistent left/right inputs.
+    /// Memoising the first delta and reusing it for every later consumer
+    /// in the same `run_circuit` pass makes shared subtrees behave like
+    /// a true DAG instead of a tree.
+    ///
+    /// Cleared at the start of each `commit()` / `execute()` so it never
+    /// leaks across circuit runs.
+    exec_node_cache: HashMap<i64, Delta>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -742,6 +767,7 @@ impl DbspCircuit {
             internal_state_index_root,
             order_by,
             limit,
+            exec_node_cache: HashMap::default(),
         }
     }
 
@@ -898,6 +924,13 @@ impl DbspCircuit {
             self.restore_recursive_operators_if_needed(&pager)?;
             // Create temporary cursors for execute (non-commit) operations
             let mut cursors = self.new_state_cursors(pager.clone())?;
+            // Fresh per-circuit-run memo (see DbspCircuit::exec_node_cache).
+            // For non-commit `eval`, double-execution would still produce
+            // duplicate work; for commit it would corrupt operator state.
+            // Either way, every public entry point starts with an empty memo.
+            if matches!(execute_state, ExecuteState::Init { .. }) {
+                self.exec_node_cache.clear();
+            }
             self.execute_node(root_id, pager, execute_state, false, &mut cursors)
         } else {
             Err(LimboError::ParseError(
@@ -1024,7 +1057,7 @@ impl DbspCircuit {
                     _ => {
                         return Err(LimboError::InternalError(format!(
                             "expected integer rowid in matview index record at position {num_sort_cols}, found {rowid_val:?}"
-                        )))
+                        )));
                     }
                 };
                 // all_vals now holds storage-order data values (sort cols first,
@@ -1091,6 +1124,9 @@ impl DbspCircuit {
                 CommitState::Init => {
                     // Create state cursors when entering CommitOperators state
                     let state_cursors = Box::new(self.new_state_cursors(pager.clone())?);
+
+                    // Fresh per-commit memo (see DbspCircuit::exec_node_cache).
+                    self.exec_node_cache.clear();
 
                     self.commit_state = CommitState::CommitOperators {
                         execute_state: Box::new(ExecuteState::Init {
@@ -1442,6 +1478,18 @@ impl DbspCircuit {
                         // Get the (node_id, state) pair for the current index
                         let (input_node_id, input_state) = &mut input_states[*current_index];
 
+                        // Diamond-DAG memo: if a sibling consumer already
+                        // evaluated this subtree in this run, reuse the delta
+                        // instead of re-running stateful operators (which would
+                        // observe their own first-run side effects on btree
+                        // state and emit a *different* delta).
+                        if let Some(cached) = self.exec_node_cache.get(input_node_id) {
+                            input_deltas.push(cached.clone());
+                            *current_index += 1;
+                            *temp_cursors = None;
+                            continue;
+                        }
+
                         // Reuse persisted cursors across I/O yields so operator
                         // state (e.g. WriteRow::InsertIndex { sought: true })
                         // stays consistent with the cursor's page stack position.
@@ -1472,6 +1520,9 @@ impl DbspCircuit {
 
                     let output_delta =
                         return_if_io!(node.process_node(eval_state, commit_operators, cursors));
+                    // Memoise so sibling consumers in the same circuit run
+                    // see the *same* delta — see DbspCircuit::exec_node_cache.
+                    self.exec_node_cache.insert(node_id, output_delta.clone());
                     return Ok(IOResult::Done(output_delta));
                 }
                 ExecuteState::ProcessingRecursive {
@@ -1523,6 +1574,13 @@ impl DbspCircuit {
                                     Some(Box::new(self.new_state_cursors(pager.clone())?));
                             }
                             let tc = temp_cursors.as_mut().unwrap();
+
+                            // Each recursive iteration is a *separate pass*
+                            // through the body, so the diamond-DAG memo must
+                            // not leak deltas from one iteration into another.
+                            // Clear before the base case (first pass) and again
+                            // before each recursive step.
+                            self.exec_node_cache.clear();
 
                             // Execute the base case
                             let base_delta = return_if_io!(self.execute_node(
@@ -1579,6 +1637,10 @@ impl DbspCircuit {
                                     Some(Box::new(self.new_state_cursors(pager.clone())?));
                             }
                             let tc = temp_cursors.as_mut().unwrap();
+
+                            // Fresh memo per recursive iteration — see the
+                            // matching clear in `RecursiveState::Init`.
+                            self.exec_node_cache.clear();
 
                             let step_delta = return_if_io!(self.execute_node(
                                 *recursive_step_id,
@@ -1703,6 +1765,17 @@ impl DbspCircuit {
                     writeln!(
                         f,
                         "{indent}Merge[{node_id}]: UNION/Recursive (schema: {} columns)",
+                        schema.columns.len()
+                    )?;
+                }
+                DbspOperator::MatchCounter {
+                    schema,
+                    right_column_count,
+                } => {
+                    writeln!(
+                        f,
+                        "{indent}MatchCounter[{node_id}]: LEFT JOIN antijoin half (R cols: {}, schema: {})",
+                        right_column_count,
                         schema.columns.len()
                     )?;
                 }
@@ -1993,12 +2066,16 @@ impl DbspCompiler {
 
                 // Get input column names for the ProjectOperator
                 let input_schema = proj.input.schema();
-                let input_column_names: Vec<String> = input_schema.columns.iter()
+                let input_column_names: Vec<String> = input_schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
 
                 // Convert logical expressions to DBSP expressions
-                let dbsp_exprs = proj.exprs.iter()
+                let dbsp_exprs = proj
+                    .exprs
+                    .iter()
                     .map(Self::compile_expr)
                     .collect::<Result<Vec<_>>>()?;
 
@@ -2012,13 +2089,21 @@ impl DbspCompiler {
                 }
 
                 // Get output column names from the projection schema
-                let output_column_names: Vec<String> = proj.schema.columns.iter()
+                let output_column_names: Vec<String> = proj
+                    .schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
 
                 // Create the ProjectOperator
                 let executable: Box<dyn IncrementalOperator> =
-                    Box::new(ProjectOperator::from_compiled(compiled_exprs, aliases, input_column_names, output_column_names)?);
+                    Box::new(ProjectOperator::from_compiled(
+                        compiled_exprs,
+                        aliases,
+                        input_column_names,
+                        output_column_names,
+                    )?);
 
                 // Create projection node
                 let node_id = self.circuit.add_node(
@@ -2077,7 +2162,9 @@ impl DbspCompiler {
                     }
 
                     // Get input column names for ProjectOperator
-                    let input_column_names: Vec<String> = input_schema.columns.iter()
+                    let input_column_names: Vec<String> = input_schema
+                        .columns
+                        .iter()
                         .map(|col| col.name.clone())
                         .collect();
 
@@ -2087,7 +2174,7 @@ impl DbspCompiler {
                             compiled_exprs.clone(),
                             aliases.clone(),
                             input_column_names,
-                            output_names.clone()
+                            output_names.clone(),
                         )?);
 
                     // Create updated schema for the projection output
@@ -2097,7 +2184,7 @@ impl DbspCompiler {
                         table: None,
                         database: None,
                         table_alias: None,
-                        ty: Type::Integer,  // Computed expressions default to Integer
+                        ty: Type::Integer, // Computed expressions default to Integer
                     });
                     let proj_schema = SchemaRef::new(LogicalSchema {
                         columns: proj_schema_columns,
@@ -2115,15 +2202,19 @@ impl DbspCompiler {
 
                     // Now create a filter that replaces the complex expression with the temp column
                     // but keeps all other conditions intact
-                    let replaced_predicate = Self::replace_complex_with_temp(&filter.predicate, temp_column_name)?;
-                    let filter_predicate = Self::compile_filter_predicate(&replaced_predicate, &proj_schema)?;
+                    let replaced_predicate =
+                        Self::replace_complex_with_temp(&filter.predicate, temp_column_name)?;
+                    let filter_predicate =
+                        Self::compile_filter_predicate(&replaced_predicate, &proj_schema)?;
 
                     let filter_executable: Box<dyn IncrementalOperator> =
                         Box::new(FilterOperator::new(filter_predicate));
 
                     // Create filter node
                     let filter_id = self.circuit.add_node(
-                        DbspOperator::Filter { predicate: Self::compile_expr(&replaced_predicate)? },
+                        DbspOperator::Filter {
+                            predicate: Self::compile_expr(&replaced_predicate)?,
+                        },
                         vec![proj_id],
                         filter_executable,
                     );
@@ -2150,13 +2241,13 @@ impl DbspCompiler {
                             final_exprs,
                             final_aliases,
                             filter_output_names,
-                            final_names.clone()
+                            final_names.clone(),
                         )?);
 
                     let final_id = self.circuit.add_node(
                         DbspOperator::Projection {
                             exprs: final_dbsp_exprs,
-                            schema: input_schema.clone(),  // Back to original schema
+                            schema: input_schema.clone(), // Back to original schema
                         },
                         vec![filter_id],
                         final_proj_executable,
@@ -2169,7 +2260,8 @@ impl DbspCompiler {
                     let dbsp_predicate = Self::compile_expr(&filter.predicate)?;
 
                     // Convert to FilterPredicate
-                    let filter_predicate = Self::compile_filter_predicate(&filter.predicate, input_schema)?;
+                    let filter_predicate =
+                        Self::compile_filter_predicate(&filter.predicate, input_schema)?;
 
                     // Create executable operator
                     let executable: Box<dyn IncrementalOperator> =
@@ -2177,7 +2269,9 @@ impl DbspCompiler {
 
                     // Create filter node
                     let node_id = self.circuit.add_node(
-                        DbspOperator::Filter { predicate: dbsp_predicate },
+                        DbspOperator::Filter {
+                            predicate: dbsp_predicate,
+                        },
                         vec![input_id],
                         executable,
                     );
@@ -2190,7 +2284,9 @@ impl DbspCompiler {
 
                 // Get input column names
                 let input_schema = agg.input.schema();
-                let input_column_names: Vec<String> = input_schema.columns.iter()
+                let input_column_names: Vec<String> = input_schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
 
@@ -2201,10 +2297,14 @@ impl DbspCompiler {
                     // For now, only support simple column references in GROUP BY
                     if let LogicalExpr::Column(col) = expr {
                         // Find the column index in the input schema using qualified lookup
-                        let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                            .ok_or_else(|| LimboError::ParseError(
-                                format!("GROUP BY column '{}' not found in input", col.name)
-                            ))?;
+                        let (col_idx, _) = input_schema
+                            .find_column(&col.name, col.table.as_deref())
+                            .ok_or_else(|| {
+                                LimboError::ParseError(format!(
+                                    "GROUP BY column '{}' not found in input",
+                                    col.name
+                                ))
+                            })?;
                         group_by_indices.push(col_idx);
                         dbsp_group_exprs.push(DbspExpr::Column(col.name.clone()));
                     } else {
@@ -2217,7 +2317,12 @@ impl DbspCompiler {
                 // Compile aggregate expressions (both DISTINCT and regular)
                 let mut aggregate_functions = Vec::new();
                 for expr in &agg.aggr_expr {
-                    if let LogicalExpr::AggregateFunction { fun, args, distinct } = expr {
+                    if let LogicalExpr::AggregateFunction {
+                        fun,
+                        args,
+                        distinct,
+                    } = expr
+                    {
                         use crate::function::AggFunc;
                         use crate::incremental::aggregate_operator::AggregateFunction;
 
@@ -2226,14 +2331,17 @@ impl DbspCompiler {
                                 if *distinct {
                                     // COUNT(DISTINCT col)
                                     if args.is_empty() {
-                                        return Err(LimboError::ParseError("COUNT(DISTINCT) requires an argument".to_string()));
+                                        return Err(LimboError::ParseError(
+                                            "COUNT(DISTINCT) requires an argument".to_string(),
+                                        ));
                                     }
                                     if let LogicalExpr::Column(col) = &args[0] {
                                         let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
                                             .ok_or_else(|| LimboError::ParseError(
                                                 format!("COUNT(DISTINCT) column '{}' not found in input", col.name)
                                             ))?;
-                                        aggregate_functions.push(AggregateFunction::CountDistinct(col_idx));
+                                        aggregate_functions
+                                            .push(AggregateFunction::CountDistinct(col_idx));
                                     } else {
                                         return Err(LimboError::ParseError(
                                             "Only column references are supported in aggregate functions for incremental views".to_string()
@@ -2245,16 +2353,23 @@ impl DbspCompiler {
                             }
                             AggFunc::Sum => {
                                 if args.is_empty() {
-                                    return Err(LimboError::ParseError("SUM requires an argument".to_string()));
+                                    return Err(LimboError::ParseError(
+                                        "SUM requires an argument".to_string(),
+                                    ));
                                 }
                                 // Extract column index from the argument
                                 if let LogicalExpr::Column(col) = &args[0] {
-                                    let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("SUM column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (col_idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "SUM column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     if *distinct {
-                                        aggregate_functions.push(AggregateFunction::SumDistinct(col_idx));
+                                        aggregate_functions
+                                            .push(AggregateFunction::SumDistinct(col_idx));
                                     } else {
                                         aggregate_functions.push(AggregateFunction::Sum(col_idx));
                                     }
@@ -2266,15 +2381,22 @@ impl DbspCompiler {
                             }
                             AggFunc::Avg => {
                                 if args.is_empty() {
-                                    return Err(LimboError::ParseError("AVG requires an argument".to_string()));
+                                    return Err(LimboError::ParseError(
+                                        "AVG requires an argument".to_string(),
+                                    ));
                                 }
                                 if let LogicalExpr::Column(col) = &args[0] {
-                                    let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("AVG column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (col_idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "AVG column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     if *distinct {
-                                        aggregate_functions.push(AggregateFunction::AvgDistinct(col_idx));
+                                        aggregate_functions
+                                            .push(AggregateFunction::AvgDistinct(col_idx));
                                     } else {
                                         aggregate_functions.push(AggregateFunction::Avg(col_idx));
                                     }
@@ -2286,13 +2408,19 @@ impl DbspCompiler {
                             }
                             AggFunc::Min => {
                                 if args.is_empty() {
-                                    return Err(LimboError::ParseError("MIN requires an argument".to_string()));
+                                    return Err(LimboError::ParseError(
+                                        "MIN requires an argument".to_string(),
+                                    ));
                                 }
                                 if let LogicalExpr::Column(col) = &args[0] {
-                                    let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("MIN column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (col_idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "MIN column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     aggregate_functions.push(AggregateFunction::Min(col_idx));
                                 } else {
                                     return Err(LimboError::ParseError(
@@ -2302,13 +2430,19 @@ impl DbspCompiler {
                             }
                             AggFunc::Max => {
                                 if args.is_empty() {
-                                    return Err(LimboError::ParseError("MAX requires an argument".to_string()));
+                                    return Err(LimboError::ParseError(
+                                        "MAX requires an argument".to_string(),
+                                    ));
                                 }
                                 if let LogicalExpr::Column(col) = &args[0] {
-                                    let (col_idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("MAX column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (col_idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "MAX column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     aggregate_functions.push(AggregateFunction::Max(col_idx));
                                 } else {
                                     return Err(LimboError::ParseError(
@@ -2319,14 +2453,18 @@ impl DbspCompiler {
                             AggFunc::GroupConcat | AggFunc::StringAgg => {
                                 if args.is_empty() {
                                     return Err(LimboError::ParseError(
-                                        "group_concat requires an argument".to_string()
+                                        "group_concat requires an argument".to_string(),
                                     ));
                                 }
                                 let col_idx = if let LogicalExpr::Column(col) = &args[0] {
-                                    let (idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("group_concat column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "group_concat column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     idx
                                 } else {
                                     return Err(LimboError::ParseError(
@@ -2350,23 +2488,33 @@ impl DbspCompiler {
                                     }
                                 };
                                 aggregate_functions.push(if *distinct {
-                                    AggregateFunction::GroupConcatDistinct { col: col_idx, separator }
+                                    AggregateFunction::GroupConcatDistinct {
+                                        col: col_idx,
+                                        separator,
+                                    }
                                 } else {
-                                    AggregateFunction::GroupConcat { col: col_idx, separator }
+                                    AggregateFunction::GroupConcat {
+                                        col: col_idx,
+                                        separator,
+                                    }
                                 });
                             }
                             #[cfg(feature = "json")]
                             AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
                                 if args.is_empty() {
                                     return Err(LimboError::ParseError(
-                                        "json_group_array requires an argument".to_string()
+                                        "json_group_array requires an argument".to_string(),
                                     ));
                                 }
                                 let col_idx = if let LogicalExpr::Column(col) = &args[0] {
-                                    let (idx, _) = input_schema.find_column(&col.name, col.table.as_deref())
-                                        .ok_or_else(|| LimboError::ParseError(
-                                            format!("json_group_array column '{}' not found in input", col.name)
-                                        ))?;
+                                    let (idx, _) = input_schema
+                                        .find_column(&col.name, col.table.as_deref())
+                                        .ok_or_else(|| {
+                                            LimboError::ParseError(format!(
+                                                "json_group_array column '{}' not found in input",
+                                                col.name
+                                            ))
+                                        })?;
                                     idx
                                 } else {
                                     return Err(LimboError::ParseError(
@@ -2385,14 +2533,14 @@ impl DbspCompiler {
                                 ));
                             }
                             _ => {
-                                return Err(LimboError::ParseError(
-                                    format!("Unsupported aggregate function in DBSP compiler: {fun:?}")
-                                ));
+                                return Err(LimboError::ParseError(format!(
+                                    "Unsupported aggregate function in DBSP compiler: {fun:?}"
+                                )));
                             }
                         }
                     } else {
                         return Err(LimboError::ParseError(
-                            "Expected aggregate function in aggregate expressions".to_string()
+                            "Expected aggregate function in aggregate expressions".to_string(),
                         ));
                     }
                 }
@@ -2428,19 +2576,55 @@ impl DbspCompiler {
                 let left_schema = join.left.schema();
                 let right_schema = join.right.schema();
 
-                // Handle join filter conditions by pushing them down
+                // Handle join filter conditions by pushing them down.
+                // For LEFT JOIN this must be join-type-aware: pushing a LeftOnly
+                // conjunct to the left input would drop L rows that should
+                // null-pad. Only RightOnly is safe to push (equivalent to
+                // LEFT JOIN (R WHERE p)). LeftOnly and Cross stay above the
+                // join (applied to the merged output).
+                let is_left_outer = matches!(join.join_type, LogicalJoinType::Left);
                 let mut cross_side_filters = Vec::new();
                 if let Some(ref filter) = join.filter {
                     let conjuncts = Self::split_conjuncts(filter);
                     for conjunct in conjuncts {
                         match Self::classify_filter_side(&conjunct, left_schema, right_schema) {
                             FilterSide::LeftOnly => {
-                                left_id = self.add_filter_node(left_id, &conjunct, left_schema)?;
+                                if is_left_outer {
+                                    // Pushing a LeftOnly ON-conjunct to L would
+                                    // drop L rows that should still appear with
+                                    // NULL R columns. Applying it post-merge
+                                    // would *also* drop the null-padded rows
+                                    // (they have non-NULL L columns and would
+                                    // also fail the predicate). Correct
+                                    // handling requires teaching MatchCounter
+                                    // to treat LeftOnly-failing L rows as
+                                    // forced-unmatched. That's not in scope
+                                    // for this PR — reject to keep semantics
+                                    // safe.
+                                    return Err(LimboError::ParseError(
+                                        "LEFT JOIN with non-equijoin ON-conjuncts \
+                                         referencing only the left side is not yet \
+                                         supported in incremental views"
+                                            .to_string(),
+                                    ));
+                                } else {
+                                    left_id =
+                                        self.add_filter_node(left_id, &conjunct, left_schema)?;
+                                }
                             }
                             FilterSide::RightOnly => {
-                                right_id = self.add_filter_node(right_id, &conjunct, right_schema)?;
+                                right_id =
+                                    self.add_filter_node(right_id, &conjunct, right_schema)?;
                             }
                             FilterSide::Cross => {
+                                if is_left_outer {
+                                    return Err(LimboError::ParseError(
+                                        "LEFT JOIN with non-equijoin ON-conjuncts \
+                                         spanning both sides is not yet supported \
+                                         in incremental views"
+                                            .to_string(),
+                                    ));
+                                }
                                 cross_side_filters.push(conjunct);
                             }
                         }
@@ -2448,17 +2632,23 @@ impl DbspCompiler {
                 }
 
                 // Get column names from left and right
-                let left_columns: Vec<String> = left_schema.columns.iter()
+                let left_columns: Vec<String> = left_schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
-                let right_columns: Vec<String> = right_schema.columns.iter()
+                let right_columns: Vec<String> = right_schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
+                let right_column_count = right_columns.len();
 
                 // Check if we have at least one equijoin condition
                 if join.on.is_empty() {
                     return Err(LimboError::ParseError(
-                        "Joins in materialized views must have at least one equality condition.".to_string()
+                        "Joins in materialized views must have at least one equality condition."
+                            .to_string(),
                     ));
                 }
 
@@ -2468,16 +2658,23 @@ impl DbspCompiler {
                 let mut dbsp_on_exprs = Vec::new();
 
                 for (left_expr, right_expr) in &join.on {
-                    if let (LogicalExpr::Column(first_col), LogicalExpr::Column(second_col)) = (left_expr, right_expr) {
+                    if let (LogicalExpr::Column(first_col), LogicalExpr::Column(second_col)) =
+                        (left_expr, right_expr)
+                    {
                         let (actual_left_col, actual_left_idx, actual_right_col, actual_right_idx) =
-                            Self::resolve_join_columns(first_col, second_col, left_schema, right_schema)?;
+                            Self::resolve_join_columns(
+                                first_col,
+                                second_col,
+                                left_schema,
+                                right_schema,
+                            )?;
 
                         left_key_indices.push(actual_left_idx);
                         right_key_indices.push(actual_right_idx);
 
                         dbsp_on_exprs.push((
                             DbspExpr::Column(actual_left_col.name.clone()),
-                            DbspExpr::Column(actual_right_col.name.clone())
+                            DbspExpr::Column(actual_right_col.name.clone()),
                         ));
                     } else {
                         return Err(LimboError::ParseError(
@@ -2486,46 +2683,115 @@ impl DbspCompiler {
                     }
                 }
 
-                // Convert logical join type to operator join type
-                let operator_join_type = match join.join_type {
-                    LogicalJoinType::Inner => JoinType::Inner,
-                    LogicalJoinType::Left => JoinType::Left,
-                    LogicalJoinType::Right => JoinType::Right,
-                    LogicalJoinType::Full => JoinType::Full,
-                    LogicalJoinType::Cross => JoinType::Cross,
+                // For LEFT JOIN, build a 3-operator subgraph:
+                //   InnerJoinOperator (matched rows) ─┐
+                //                                     ├─► MergeOperator (UNION ALL)
+                //   MatchCounterOperator (null-pad) ──┘
+                // Both children consume [left_id, right_id]. The MergeOperator's
+                // output replaces the single Join node that an INNER JOIN would
+                // produce.
+                let mut node_id = match join.join_type {
+                    LogicalJoinType::Left => {
+                        // 1. Inner join sub-component (matched rows).
+                        let inner_op_id = self.circuit.next_id;
+                        let inner_executable: Box<dyn IncrementalOperator> =
+                            Box::new(JoinOperator::new(
+                                inner_op_id,
+                                JoinType::Inner,
+                                left_key_indices.clone(),
+                                right_key_indices.clone(),
+                                left_columns.clone(),
+                                right_columns.clone(),
+                            )?);
+                        let inner_id = self.circuit.add_node(
+                            DbspOperator::Join {
+                                join_type: JoinType::Inner,
+                                on_exprs: dbsp_on_exprs.clone(),
+                                schema: join.schema.clone(),
+                            },
+                            vec![left_id, right_id],
+                            inner_executable,
+                        );
+
+                        // 2. Match-counter operator (null-padded antijoin half).
+                        let mc_op_id = self.circuit.next_id;
+                        let mc_executable: Box<dyn IncrementalOperator> =
+                            Box::new(MatchCounterOperator::new(
+                                mc_op_id,
+                                left_key_indices.clone(),
+                                right_key_indices.clone(),
+                                right_column_count,
+                            ));
+                        let mc_id = self.circuit.add_node(
+                            DbspOperator::MatchCounter {
+                                schema: join.schema.clone(),
+                                right_column_count,
+                            },
+                            vec![left_id, right_id],
+                            mc_executable,
+                        );
+
+                        // 3. UNION ALL the two outputs.
+                        use crate::incremental::merge_operator::{MergeOperator, UnionMode};
+                        let merge_op_id = self.circuit.next_id;
+                        let merge_executable: Box<dyn IncrementalOperator> =
+                            Box::new(MergeOperator::new(
+                                merge_op_id,
+                                UnionMode::All {
+                                    left_table: format!("_inner_join_{inner_id}"),
+                                    right_table: format!("_match_counter_{mc_id}"),
+                                },
+                            ));
+                        self.circuit.add_node(
+                            DbspOperator::Merge {
+                                schema: join.schema.clone(),
+                            },
+                            vec![inner_id, mc_id],
+                            merge_executable,
+                        )
+                    }
+                    LogicalJoinType::Inner
+                    | LogicalJoinType::Right
+                    | LogicalJoinType::Full
+                    | LogicalJoinType::Cross => {
+                        let operator_join_type = match join.join_type {
+                            LogicalJoinType::Inner => JoinType::Inner,
+                            LogicalJoinType::Left => unreachable!(),
+                            LogicalJoinType::Right => JoinType::Right,
+                            LogicalJoinType::Full => JoinType::Full,
+                            LogicalJoinType::Cross => JoinType::Cross,
+                        };
+                        let operator_id = self.circuit.next_id;
+                        let executable: Box<dyn IncrementalOperator> = Box::new(JoinOperator::new(
+                            operator_id,
+                            operator_join_type.clone(),
+                            left_key_indices,
+                            right_key_indices,
+                            left_columns,
+                            right_columns,
+                        )?);
+                        self.circuit.add_node(
+                            DbspOperator::Join {
+                                join_type: operator_join_type,
+                                on_exprs: dbsp_on_exprs,
+                                schema: join.schema.clone(),
+                            },
+                            vec![left_id, right_id],
+                            executable,
+                        )
+                    }
                 };
-
-                // Create JoinOperator
-                let operator_id = self.circuit.next_id;
-                let executable: Box<dyn IncrementalOperator> = Box::new(JoinOperator::new(
-                    operator_id,
-                    operator_join_type.clone(),
-                    left_key_indices,
-                    right_key_indices,
-                    left_columns,
-                    right_columns,
-                )?);
-
-                // Create join node
-                let mut node_id = self.circuit.add_node(
-                    DbspOperator::Join {
-                        join_type: operator_join_type,
-                        on_exprs: dbsp_on_exprs,
-                        schema: join.schema.clone(),
-                    },
-                    vec![left_id, right_id],
-                    executable,
-                );
 
                 // Apply cross-side filters as a post-join filter
                 if !cross_side_filters.is_empty() {
-                    let combined = cross_side_filters.into_iter().reduce(|a, b| {
-                        LogicalExpr::BinaryExpr {
+                    let combined = cross_side_filters
+                        .into_iter()
+                        .reduce(|a, b| LogicalExpr::BinaryExpr {
                             left: Box::new(a),
                             op: BinaryOperator::And,
                             right: Box::new(b),
-                        }
-                    }).unwrap();
+                        })
+                        .unwrap();
                     node_id = self.add_filter_node(node_id, &combined, &join.schema)?;
                 }
 
@@ -2559,20 +2825,20 @@ impl DbspCompiler {
                 let group_by: Vec<usize> = (0..input_schema.columns.len()).collect();
 
                 // Column names for the operator
-                let input_column_names: Vec<String> = input_schema.columns.iter()
+                let input_column_names: Vec<String> = input_schema
+                    .columns
+                    .iter()
                     .map(|col| col.name.clone())
                     .collect();
 
                 // Create the aggregate operator with DISTINCT mode
                 let operator_id = self.circuit.next_id;
-                let executable: Box<dyn IncrementalOperator> = Box::new(
-                    AggregateOperator::new(
-                        operator_id,
-                        group_by,
-                        vec![], // Empty aggregates indicates plain DISTINCT
-                        input_column_names,
-                    )?,
-                );
+                let executable: Box<dyn IncrementalOperator> = Box::new(AggregateOperator::new(
+                    operator_id,
+                    group_by,
+                    vec![], // Empty aggregates indicates plain DISTINCT
+                    input_column_names,
+                )?);
 
                 // Add the node to the circuit
                 let node_id = self.circuit.add_node(
@@ -2585,9 +2851,7 @@ impl DbspCompiler {
 
                 Ok(node_id)
             }
-            LogicalPlan::RecursiveCTE(recursive) => {
-                self.compile_recursive_cte(recursive)
-            }
+            LogicalPlan::RecursiveCTE(recursive) => self.compile_recursive_cte(recursive),
             LogicalPlan::RecursiveCTERef(cte_ref) => {
                 // Look up the delay input node for this recursive CTE
                 match self.recursive_cte_refs.get(&cte_ref.name) {
@@ -2657,17 +2921,16 @@ impl DbspCompiler {
                 );
                 Ok(node_id)
             }
-            _ => Err(LimboError::ParseError(
-                format!("Unsupported operator in DBSP compiler: only Filter, Projection, Join, Aggregate, Union, EmptyRelation, and Values are supported, got: {:?}",
-                    match plan {
-                        LogicalPlan::Sort(_) => "Sort",
-                        LogicalPlan::Limit(_) => "Limit",
-                        LogicalPlan::WithCTE(_) => "WithCTE",
-                        LogicalPlan::CTERef(_) => "CTERef",
-                        _ => "Unknown",
-                    }
-                )
-            )),
+            _ => Err(LimboError::ParseError(format!(
+                "Unsupported operator in DBSP compiler: only Filter, Projection, Join, Aggregate, Union, EmptyRelation, and Values are supported, got: {:?}",
+                match plan {
+                    LogicalPlan::Sort(_) => "Sort",
+                    LogicalPlan::Limit(_) => "Limit",
+                    LogicalPlan::WithCTE(_) => "WithCTE",
+                    LogicalPlan::CTERef(_) => "CTERef",
+                    _ => "Unknown",
+                }
+            ))),
         }
     }
 
@@ -3038,7 +3301,7 @@ impl DbspCompiler {
                     _ => {
                         return Err(LimboError::ParseError(format!(
                             "Unsupported aggregate function: {fun:?}"
-                        )))
+                        )));
                     }
                 };
 
@@ -5346,7 +5609,9 @@ mod tests {
         // Create a sales table schema for testing
         let _ = test_schema!();
 
-        let (mut circuit, pager) = compile_sql!("SELECT product_id, SUM(amount) as total, COUNT(*) as cnt FROM sales GROUP BY product_id");
+        let (mut circuit, pager) = compile_sql!(
+            "SELECT product_id, SUM(amount) as total, COUNT(*) as cnt FROM sales GROUP BY product_id"
+        );
 
         // Initialize with base data: (1, 100), (1, 200), (2, 150), (2, 250)
         let mut init_data = HashMap::default();
@@ -7474,8 +7739,9 @@ mod tests {
     #[test]
     fn test_simple_cte() {
         // Simple CTE: WITH active_users AS (SELECT * FROM users WHERE age > 18) SELECT name FROM active_users
-        let (circuit, _) =
-            compile_sql!("WITH active_users AS (SELECT * FROM users WHERE age > 18) SELECT name FROM active_users");
+        let (circuit, _) = compile_sql!(
+            "WITH active_users AS (SELECT * FROM users WHERE age > 18) SELECT name FROM active_users"
+        );
 
         // After CTE inlining, this should be equivalent to:
         // SELECT name FROM (SELECT * FROM users WHERE age > 18)

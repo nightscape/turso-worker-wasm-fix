@@ -7,6 +7,7 @@ pub mod filter_operator;
 pub mod input_operator;
 pub mod join_operator;
 pub mod literal_operator;
+pub mod match_counter_operator;
 pub mod merge_operator;
 pub mod operator;
 pub mod persistence;

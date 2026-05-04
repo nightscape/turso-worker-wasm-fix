@@ -8,6 +8,7 @@ pub use crate::incremental::aggregate_operator::{
 pub use crate::incremental::filter_operator::{FilterOperator, FilterPredicate};
 pub use crate::incremental::input_operator::InputOperator;
 pub use crate::incremental::join_operator::{JoinEvalState, JoinOperator, JoinType};
+pub use crate::incremental::match_counter_operator::{MatchCounterEvalState, MatchCounterOperator};
 pub use crate::incremental::project_operator::{ProjectColumn, ProjectOperator};
 
 use crate::incremental::dbsp::{Delta, DeltaPair};
@@ -109,6 +110,7 @@ pub enum EvalState {
     Init { deltas: DeltaPair },
     Aggregate(Box<AggregateEvalState>),
     Join(Box<JoinEvalState>),
+    MatchCounter(Box<MatchCounterEvalState>),
     Done,
 }
 
@@ -3510,8 +3512,11 @@ mod tests {
             .unwrap();
 
         // Should produce 3 deletions and 3 insertions (one for each order)
-        assert_eq!(result2.changes.len(), 6,
-            "Should produce 6 changes (3 deletions + 3 insertions) when updating customer with 3 orders");
+        assert_eq!(
+            result2.changes.len(),
+            6,
+            "Should produce 6 changes (3 deletions + 3 insertions) when updating customer with 3 orders"
+        );
 
         let deletions: Vec<_> = result2.changes.iter().filter(|(_, w)| *w == -1).collect();
         let insertions: Vec<_> = result2.changes.iter().filter(|(_, w)| *w == 1).collect();
@@ -3748,7 +3753,11 @@ mod tests {
         let mut seen_rowids = HashSet::default();
         for (row, _) in &result.changes {
             let was_new = seen_rowids.insert(row.rowid);
-            assert!(was_new, "Duplicate rowid found: {}. This would cause rows to overwrite each other in btree storage!", row.rowid);
+            assert!(
+                was_new,
+                "Duplicate rowid found: {}. This would cause rows to overwrite each other in btree storage!",
+                row.rowid
+            );
         }
     }
 

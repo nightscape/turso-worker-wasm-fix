@@ -73,10 +73,17 @@ use std::fmt::{self, Display};
 // - **Commit state machine**: Persists updated state back to storage
 // - Each state represents a resumption point for when I/O operations yield
 
-/// Constants for aggregate type encoding in storage IDs (2 bits)
+/// Constants for storage-type encoding in storage IDs (2 bits).
+/// All four codes share the same `op_type` bits in `generate_storage_id`,
+/// so collisions between e.g. an aggregate's MINMAX store and a
+/// MatchCounterOperator's count store can only happen if both operators
+/// share the same `operator_id` (which they don't — each operator gets
+/// its own id from the circuit's `next_id`). The tag is purely diagnostic
+/// — it lets `pragma_dbsp_state` traces self-explain the storage layout.
 pub const AGG_TYPE_REGULAR: u8 = 0b00; // COUNT/SUM/AVG
 pub const AGG_TYPE_MINMAX: u8 = 0b01; // MIN/MAX (BTree ordering gives both)
 pub const AGG_TYPE_DISTINCT: u8 = 0b10; // DISTINCT values tracking
+pub const JOIN_TYPE_BIT: u8 = 0b11; // MatchCounterOperator (LEFT JOIN antijoin counter)
 
 /// Hash a Value to generate an element_id for DISTINCT storage
 /// Uses HashableRow with column_idx as rowid for consistent hashing
@@ -1148,7 +1155,7 @@ impl AggregateState {
                         _ => {
                             return Err(LimboError::InternalError(format!(
                                 "Expected non-negative Integer for GROUP_CONCAT multiset length, got {len:?}"
-                            )))
+                            )));
                         }
                     };
                     cursor += 1;
@@ -1168,9 +1175,11 @@ impl AggregateState {
                         })?;
                         let count = match count {
                             Value::Numeric(Numeric::Integer(n)) => *n,
-                            _ => return Err(LimboError::InternalError(format!(
-                                "Expected Integer for GROUP_CONCAT multiset count, got {count:?}"
-                            ))),
+                            _ => {
+                                return Err(LimboError::InternalError(format!(
+                                    "Expected Integer for GROUP_CONCAT multiset count, got {count:?}"
+                                )));
+                            }
                         };
                         cursor += 1;
                         map.insert(val, count);
@@ -1186,7 +1195,7 @@ impl AggregateState {
                         _ => {
                             return Err(LimboError::InternalError(format!(
                                 "Expected non-negative Integer for JSON_GROUP_ARRAY multiset length, got {len:?}"
-                            )))
+                            )));
                         }
                     };
                     cursor += 1;
@@ -1211,7 +1220,7 @@ impl AggregateState {
                             _ => {
                                 return Err(LimboError::InternalError(format!(
                                     "Expected Integer for JSON_GROUP_ARRAY multiset count, got {count:?}"
-                                )))
+                                )));
                             }
                         };
                         cursor += 1;
@@ -1818,6 +1827,9 @@ impl AggregateOperator {
             }
             EvalState::Join(_) => {
                 panic!("Join state should not appear in aggregate operator");
+            }
+            EvalState::MatchCounter(_) => {
+                panic!("MatchCounter state should not appear in aggregate operator");
             }
         }
 

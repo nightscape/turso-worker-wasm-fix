@@ -13,9 +13,10 @@
 #   14     mixed-type lex-sort lockdown (Value::Ord contract)
 #   15-16  transaction & consolidated-delta safety
 #   17-20  rejection paths (non-literal sep, non-column arg, blob input)
-#   21-25  INNER JOIN cases (LEFT JOIN is independently unsupported in IVM)
+#   21-25  INNER JOIN cases
 #   26     multi-aggregate cohabitation (state-bag isolation)
-#   27     LEFT-JOIN + array-agg locked down as expect-error sentinel
+#   27     LEFT JOIN + array-agg (returns '[null]' for unmatched parents
+#          since a synthetic NULL from the LEFT JOIN feeds the aggregate)
 
 # 1. Create matview against pre-populated source.
 test json-group-array-create {
@@ -410,17 +411,24 @@ expect {
     1|2|b|["b","c"]
 }
 
-# 27. LEFT JOIN + array aggregation: locked down as expect-error
-#     until IVM gains LEFT JOIN support (see core/incremental/join_operator.rs:398).
-#     This regression sentinel will be flipped when LEFT JOIN ships.
-test array-agg-left-join-rejected {
+# 27. LEFT JOIN + array aggregation: now supported. Output value for an
+#     unmatched parent is `'[null]'` (one synthetic NULL row from the
+#     LEFT JOIN gets aggregated). Holon needs `'[]'` here, which requires
+#     `FILTER (WHERE e.tag IS NOT NULL)` — separate engineering gap.
+#     See `testing/runner/tests/ivm-left-join.sqltest` for the LEFT JOIN
+#     coverage proper.
+test array-agg-left-join {
     CREATE TABLE parent_27 (pid INTEGER PRIMARY KEY);
     CREATE TABLE edge_27 (pid INT, tag TEXT);
+    INSERT INTO parent_27 VALUES (1),(2);
+    INSERT INTO edge_27 VALUES (1,'a');
     CREATE MATERIALIZED VIEW hydrated_27 AS
         SELECT p.pid, json_group_array(e.tag) AS tags
         FROM parent_27 p LEFT JOIN edge_27 e ON p.pid = e.pid
         GROUP BY p.pid;
+    SELECT pid, tags FROM hydrated_27 ORDER BY pid;
 }
-expect error {
-    LEFT OUTER JOIN is not yet supported in incremental views
+expect {
+    1|["a"]
+    2|[null]
 }

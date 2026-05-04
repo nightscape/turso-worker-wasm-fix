@@ -1853,6 +1853,11 @@ pub fn extract_view_columns(
     let mut tables = Vec::new();
     let mut columns = Vec::new();
     let mut column_name_counts: HashMap<String, usize> = HashMap::default();
+    // Tables whose columns must be nullable in the view's output schema:
+    // any table on the right side of a LEFT (or FULL) JOIN. Each entry is
+    // the table name OR alias (whichever was used in the FROM clause).
+    let mut nullable_table_refs: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     // Store CTE column definitions for SELECT * expansion
     let mut cte_columns: HashMap<String, Vec<String>> = HashMap::default();
     // Track seen table names for O(1) duplicate checking
@@ -1993,19 +1998,36 @@ pub fn extract_view_columns(
 
             // Add tables from JOINs (only if not CTEs)
             for join in &from.joins {
+                // For LEFT/FULL JOIN, the right-side table's columns must be
+                // nullable in the view's persistent schema (matched rows from
+                // the inner side of the join carry real values, but the
+                // unmatched-l null-padded rows produced by MatchCounterOperator
+                // contain NULLs for these columns).
+                let is_left_or_full = matches!(
+                    join.operator,
+                    ast::JoinOperator::TypedJoin(Some(jt))
+                        if jt.intersects(ast::JoinType::LEFT | ast::JoinType::RIGHT)
+                );
                 match join.table.as_ref() {
                     ast::SelectTable::Table(qualified_name, alias, _) => {
                         let table_name = normalize_ident(qualified_name.name.as_str());
+                        let alias_norm = alias.as_ref().map(|a| normalize_ident(a.name().as_str()));
                         let db_name = qualified_name
                             .db_name
                             .as_ref()
                             .map(|db| normalize_ident(db.as_str()));
+                        if is_left_or_full {
+                            // Match the lookup convention used by find_table_index:
+                            // alias takes precedence if present, otherwise name.
+                            nullable_table_refs
+                                .insert(alias_norm.clone().unwrap_or_else(|| table_name.clone()));
+                        }
                         // Skip CTEs (already added during WITH processing)
                         if !seen_tables.contains(&table_name) {
                             tables.push(ViewTable {
                                 name: table_name,
                                 db_name,
-                                alias: alias.as_ref().map(|a| normalize_ident(a.name().as_str())),
+                                alias: alias_norm,
                             });
                         }
                     }
@@ -2015,6 +2037,23 @@ pub fn extract_view_columns(
                 }
             }
         }
+
+        // Compute nullable table indices once tables are populated.
+        let nullable_table_indices: std::collections::HashSet<usize> = tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let key = t.alias.clone().unwrap_or_else(|| t.name.clone());
+                nullable_table_refs.contains(&key)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        // Helper to mark a column nullable if it came from a LEFT-JOIN-right table.
+        let apply_nullability = |table_idx: usize, column: &mut Column| {
+            if nullable_table_indices.contains(&table_idx) {
+                column.set_notnull(false);
+            }
+        };
 
         // Helper function to find table index by name or alias
         let find_table_index = |name: &str| -> Option<usize> {
@@ -2060,9 +2099,13 @@ pub fn extract_view_columns(
                             expr.to_string()
                         });
 
+                    let table_idx = table_index.unwrap_or(usize::MAX);
+                    let mut column =
+                        Column::new_default_text(Some(col_name), "TEXT".to_string(), None);
+                    apply_nullability(table_idx, &mut column);
                     columns.push(ViewColumn {
-                        table_index: table_index.unwrap_or(usize::MAX),
-                        column: Column::new_default_text(Some(col_name), "TEXT".to_string(), None),
+                        table_index: table_idx,
+                        column,
                     });
                 }
                 ast::ResultColumn::Star => {
@@ -2083,17 +2126,19 @@ pub fn extract_view_columns(
                                         col_name.clone()
                                     };
 
+                                let mut column = Column::new(
+                                    Some(final_name),
+                                    table_column.ty_str.clone(),
+                                    None,
+                                    None,
+                                    table_column.ty(),
+                                    table_column.collation_opt(),
+                                    ColDef::default(),
+                                );
+                                apply_nullability(table_idx, &mut column);
                                 columns.push(ViewColumn {
                                     table_index: table_idx,
-                                    column: Column::new(
-                                        Some(final_name),
-                                        table_column.ty_str.clone(),
-                                        None,
-                                        None,
-                                        table_column.ty(),
-                                        table_column.collation_opt(),
-                                        ColDef::default(),
-                                    ),
+                                    column,
                                 });
                             }
                         } else if let Some(cte_col_names) = cte_columns.get(&table.name) {
@@ -2112,13 +2157,15 @@ pub fn extract_view_columns(
                                         col_name.clone()
                                     };
 
+                                let mut column = Column::new_default_text(
+                                    Some(final_name),
+                                    "TEXT".to_string(),
+                                    None,
+                                );
+                                apply_nullability(table_idx, &mut column);
                                 columns.push(ViewColumn {
                                     table_index: table_idx,
-                                    column: Column::new_default_text(
-                                        Some(final_name),
-                                        "TEXT".to_string(),
-                                        None,
-                                    ),
+                                    column,
                                 });
                             }
                         }
@@ -2155,17 +2202,19 @@ pub fn extract_view_columns(
                                         col_name.clone()
                                     };
 
+                                let mut column = Column::new(
+                                    Some(final_name),
+                                    table_column.ty_str.clone(),
+                                    None,
+                                    None,
+                                    table_column.ty(),
+                                    table_column.collation_opt(),
+                                    ColDef::default(),
+                                );
+                                apply_nullability(table_idx, &mut column);
                                 columns.push(ViewColumn {
                                     table_index: table_idx,
-                                    column: Column::new(
-                                        Some(final_name),
-                                        table_column.ty_str.clone(),
-                                        None,
-                                        None,
-                                        table_column.ty(),
-                                        table_column.collation_opt(),
-                                        ColDef::default(),
-                                    ),
+                                    column,
                                 });
                             }
                         } else {

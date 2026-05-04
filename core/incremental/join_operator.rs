@@ -23,8 +23,13 @@ pub enum JoinType {
     Cross,
 }
 
-// Helper function to read the next row from the BTree for joins
-fn read_next_join_row(
+// Helper function to read the next row from the BTree for joins.
+//
+// Public so sibling operators (e.g. MatchCounterOperator for LEFT JOIN
+// support) can iterate the same persisted state without duplicating the
+// I/O state machine. The TryAdvance handling below is load-bearing —
+// see MEMORY.md "IVM JoinOperator TryAdvance Seek Bug".
+pub fn read_next_join_row(
     storage_id: i64,
     join_key: &HashableRow,
     last_element_hash: Option<Hash128>,
@@ -391,29 +396,43 @@ impl JoinOperator {
         left_columns: Vec<String>,
         right_columns: Vec<String>,
     ) -> Result<Self> {
-        // Check for unsupported join types
+        // Check for unsupported join types.
+        //
+        // Note: LEFT JOIN is no longer rejected here. The compiler dispatches
+        // LEFT JOIN to a 3-operator subgraph (this operator with JoinType::Inner
+        // for matched rows + MatchCounterOperator for null-padded unmatched +
+        // MergeOperator UNION ALL'ing them). RIGHT/FULL/CROSS remain rejected
+        // until they get their own implementations (RIGHT can be expressed as
+        // input-swapped LEFT; FULL needs a second match counter on the L side;
+        // CROSS is no-condition inner join).
         match join_type {
-            JoinType::Left => {
-                return Err(crate::LimboError::ParseError(
-                    "LEFT OUTER JOIN is not yet supported in incremental views".to_string(),
-                ))
-            }
             JoinType::Right => {
                 return Err(crate::LimboError::ParseError(
                     "RIGHT OUTER JOIN is not yet supported in incremental views".to_string(),
-                ))
+                ));
             }
             JoinType::Full => {
                 return Err(crate::LimboError::ParseError(
                     "FULL OUTER JOIN is not yet supported in incremental views".to_string(),
-                ))
+                ));
             }
             JoinType::Cross => {
                 return Err(crate::LimboError::ParseError(
                     "CROSS JOIN is not yet supported in incremental views".to_string(),
-                ))
+                ));
             }
-            JoinType::Inner => {} // Inner join is supported
+            JoinType::Inner => {}
+            JoinType::Left => {
+                // The LEFT JOIN compiler arm constructs `JoinOperator::new` with
+                // JoinType::Inner, never JoinType::Left. If we ever land here it's
+                // a programming error (caller should have routed through the 3-op
+                // subgraph). Panic rather than silently producing inner-only output.
+                return Err(crate::LimboError::InternalError(
+                    "JoinOperator::new called with JoinType::Left — caller must use \
+                     the 3-operator LEFT JOIN subgraph (Inner + MatchCounter + Merge)"
+                        .to_string(),
+                ));
+            }
         }
 
         let result = Self {
@@ -570,6 +589,9 @@ impl JoinOperator {
                 EvalState::Aggregate(_) => {
                     panic!("Aggregate state should not appear in join operator");
                 }
+                EvalState::MatchCounter(_) => {
+                    panic!("MatchCounter state should not appear in join operator");
+                }
             }
         }
     }
@@ -591,7 +613,7 @@ fn deserialize_hashable_row(blob: &[u8]) -> Result<HashableRow> {
         _ => {
             return Err(crate::LimboError::InternalError(
                 "First value must be rowid (integer)".to_string(),
-            ))
+            ));
         }
     };
 

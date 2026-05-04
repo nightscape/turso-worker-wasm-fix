@@ -17,6 +17,7 @@ mod test_ivm_dirty_pages;
 mod test_ivm_empty_cdc_batches;
 mod test_ivm_join_cursor_corruption;
 mod test_ivm_json_set;
+mod test_ivm_left_join;
 mod test_ivm_nested_join;
 mod test_ivm_pager_bulk_insert;
 mod test_ivm_recursive_cte_update_cdc;
