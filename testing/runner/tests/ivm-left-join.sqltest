@@ -346,3 +346,70 @@ expect {
     a|[]|[]
     d|[]|[]
 }
+
+# 40. Redundant UPDATE on the LEFT side drops a null-padded (unmatched)
+#     row from the matview. Repro for holon
+#     devlog/2026-05-07-turso-ivm-focus-roots-stale-rows.md.
+#
+#     Sequence:
+#       INSERT parent → matview has 1 row (null-padded, no junction).
+#       UPDATE parent SET content = 'D' (real change) → matview still 1 row.
+#       UPDATE parent SET content = 'D' (no-op, same value) → matview drops to 0.
+#
+#     Triggers when the right side of the LEFT JOIN has zero matching rows
+#     (so the row is null-padded by MatchCounterOperator).
+test left-join-redundant-update-keeps-null-padded-row {
+    CREATE TABLE parents_40 (id TEXT PRIMARY KEY, content TEXT);
+    CREATE TABLE junction_40 (pid TEXT, tag TEXT);
+    CREATE MATERIALIZED VIEW lj_40 AS
+        SELECT p.id, p.content, j.tag
+        FROM parents_40 p LEFT OUTER JOIN junction_40 j ON j.pid = p.id;
+    INSERT INTO parents_40 VALUES ('id1', 'orig');
+    UPDATE parents_40 SET content = 'D' WHERE id = 'id1';
+    UPDATE parents_40 SET content = 'D' WHERE id = 'id1';
+    SELECT id, content, COALESCE(tag,'') FROM lj_40 ORDER BY id;
+}
+expect {
+    id1|D|
+}
+
+# 41. Same as #40 but with GROUP BY, mirroring the holon `block` matview
+#     shape (the bug also affects matviews that group every base column,
+#     not just the column-list shape in #40).
+test left-join-redundant-update-with-group-by {
+    CREATE TABLE parents_41 (id TEXT PRIMARY KEY, content TEXT);
+    CREATE TABLE junction_41 (pid TEXT, tag TEXT);
+    CREATE MATERIALIZED VIEW lj_41 AS
+        SELECT p.id, p.content
+        FROM parents_41 p LEFT OUTER JOIN junction_41 j ON j.pid = p.id
+        GROUP BY p.id, p.content;
+    INSERT INTO parents_41 VALUES ('id1', 'orig');
+    UPDATE parents_41 SET content = 'D' WHERE id = 'id1';
+    UPDATE parents_41 SET content = 'D' WHERE id = 'id1';
+    SELECT id, content FROM lj_41 ORDER BY id;
+}
+expect {
+    id1|D
+}
+
+# 42. Multiple no-op UPDATEs in a single transaction. δL accumulates
+#     [del(orig), ins(D), del(D), ins(D), del(D), ins(D)] — without
+#     consolidation MatchCounter would emit a spurious null-pad
+#     retraction every redundant-update pair.
+test left-join-redundant-update-batch-tx {
+    CREATE TABLE parents_42 (id TEXT PRIMARY KEY, content TEXT);
+    CREATE TABLE junction_42 (pid TEXT, tag TEXT);
+    CREATE MATERIALIZED VIEW lj_42 AS
+        SELECT p.id, p.content, j.tag
+        FROM parents_42 p LEFT OUTER JOIN junction_42 j ON j.pid = p.id;
+    INSERT INTO parents_42 VALUES ('id1', 'orig');
+    BEGIN;
+    UPDATE parents_42 SET content = 'D' WHERE id = 'id1';
+    UPDATE parents_42 SET content = 'D' WHERE id = 'id1';
+    UPDATE parents_42 SET content = 'D' WHERE id = 'id1';
+    COMMIT;
+    SELECT id, content, COALESCE(tag,'') FROM lj_42 ORDER BY id;
+}
+expect {
+    id1|D|
+}

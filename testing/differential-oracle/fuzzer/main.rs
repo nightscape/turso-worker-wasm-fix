@@ -79,6 +79,12 @@ struct Args {
     /// that only trigger with actual disk I/O (re-entrancy, cache eviction, WAL checkpointing).
     #[arg(long)]
     file_io: bool,
+
+    /// Probability (0.0–1.0) that a successful DML statement is immediately
+    /// re-executed verbatim. Catches IVM idempotency bugs (e.g., redundant
+    /// UPDATE-to-same-value drops null-padded LEFT JOIN rows).
+    #[arg(long, default_value_t = 0.0)]
+    redundant_dml_probability: f64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -276,6 +282,11 @@ fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
             args.large_batch_probability
         },
         file_io: args.file_io,
+        redundant_dml_probability: if args.matview && args.redundant_dml_probability == 0.0 {
+            0.1
+        } else {
+            args.redundant_dml_probability
+        },
     };
 
     tracing::info!("Starting differential_fuzzer with config: {:?}", config);

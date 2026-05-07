@@ -415,7 +415,17 @@ impl MatchCounterOperator {
                 EvalState::Uninitialized => {
                     panic!("MatchCounterOperator::eval called with Uninitialized state");
                 }
-                EvalState::Init { deltas } => {
+                EvalState::Init { mut deltas } => {
+                    // Consolidate input deltas before eval. The algorithm
+                    // reads l_pre / c_pre from storage once and computes
+                    // post per-entry, so two entries affecting the same
+                    // row cannot see each other's effect — a no-op UPDATE
+                    // (del+ins with identical values) would otherwise
+                    // emit a spurious null-pad retraction. Mirror the
+                    // consolidation in `commit` so eval-only paths
+                    // (uncommitted reads) get the same correctness.
+                    deltas.left.consolidate();
+                    deltas.right.consolidate();
                     // Phase A: aggregate δR_count by join key (in memory).
                     let key_deltas = self.compute_key_deltas(&deltas.right);
 
@@ -787,9 +797,19 @@ impl IncrementalOperator for MatchCounterOperator {
 
     fn commit(
         &mut self,
-        deltas: DeltaPair,
+        mut deltas: DeltaPair,
         cursors: &mut DbspStateCursors,
     ) -> Result<IOResult<Delta>> {
+        // Consolidate input deltas. The eval algorithm reads l_pre / c_pre
+        // from storage and computes the post state per-entry as
+        // pre + this_entry_weight, but storage isn't updated until after
+        // eval — so two deltas affecting the same row don't see each
+        // other's effect. A no-op UPDATE (delete + insert with identical
+        // values) consolidates to an empty delta; without consolidation
+        // each entry is processed independently and emits a spurious
+        // null-pad retraction. See ivm-left-join.sqltest tests #40-#41.
+        deltas.left.consolidate();
+        deltas.right.consolidate();
         loop {
             let mut state =
                 std::mem::replace(&mut self.commit_state, MatchCounterCommitState::Invalid);

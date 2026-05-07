@@ -139,24 +139,40 @@ impl MaterializedViewCursor {
         self.btree_cursor.as_mut()
     }
 
-    /// Compute transaction changes lazily on first access
+    /// Compute transaction changes lazily on first access.
+    ///
+    /// For chained matviews (matview reading from another matview) we must also
+    /// recompute upstream matviews' uncommitted output deltas and feed them as
+    /// inputs to our circuit — otherwise reads inside an open transaction miss
+    /// changes that flowed in through an upstream matview but have not yet been
+    /// committed (the COMMIT-time `apply_view_deltas` cascade hasn't run yet).
     fn ensure_tx_changes_computed(&mut self) -> Result<IOResult<()>> {
-        // Check if we've already processed the current state
-        let current_len = self.tx_state.len();
+        let current_len = self.total_relevant_tx_len();
         if current_len == self.last_tx_state_len {
             return Ok(IOResult::Done(()));
         }
 
-        // Get the view and the current transaction state
-        let mut view_guard = self.view.lock();
-        let table_deltas = self.tx_state.get_table_deltas();
+        let upstream_outputs = return_if_io!(self.compute_upstream_outputs());
 
-        // Process the deltas through the circuit to get materialized changes
         let mut uncommitted = DeltaSet::new();
-        for (table_name, delta) in table_deltas {
+        for (table_name, delta) in self.tx_state.get_table_deltas() {
             uncommitted.insert(table_name, delta);
         }
+        let our_refs: Vec<String> = {
+            let view_guard = self.view.lock();
+            view_guard
+                .get_referenced_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        for ref_name in &our_refs {
+            if let Some(out_delta) = upstream_outputs.get(ref_name) {
+                uncommitted.insert(ref_name.clone(), out_delta.clone());
+            }
+        }
 
+        let mut view_guard = self.view.lock();
         let (processed_delta, is_full_result) = return_if_io!(view_guard.execute_with_uncommitted(
             uncommitted,
             self.pager.clone(),
@@ -173,6 +189,121 @@ impl MaterializedViewCursor {
         self.sorted_index_snapshot = None;
         self.sorted_index_pos = 0;
         Ok(IOResult::Done(()))
+    }
+
+    /// Total size of tx state across this view and every transitively-upstream
+    /// matview. Drives the change-detection cache; if any upstream's tx_state
+    /// grew since the last call we must recompute.
+    fn total_relevant_tx_len(&self) -> usize {
+        let mut total = self.tx_state.len();
+        for name in self.collect_upstream_view_names() {
+            if let Some(state) = self.conn.view_transaction_states.get(&name) {
+                total += state.len();
+            }
+        }
+        total
+    }
+
+    /// Collect upstream matview names in topological order (deepest first),
+    /// excluding self. Empty for non-chained matviews — the common case.
+    fn collect_upstream_view_names(&self) -> Vec<String> {
+        let direct_refs: Vec<String> = {
+            let view_guard = self.view.lock();
+            view_guard
+                .get_referenced_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        let schema = self.conn.schema.read();
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut order: Vec<String> = Vec::new();
+        // DFS each direct reference; only matview references contribute.
+        for name in &direct_refs {
+            Self::dfs_upstream(&schema, name, &mut visited, &mut order);
+        }
+        order
+    }
+
+    fn dfs_upstream(
+        schema: &crate::schema::Schema,
+        name: &str,
+        visited: &mut std::collections::HashSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(name) {
+            return;
+        }
+        let Some(view_arc) = schema.get_materialized_view(name) else {
+            return;
+        };
+        visited.insert(name.to_string());
+        let upstream_refs: Vec<String> = {
+            let upstream = view_arc.lock();
+            upstream
+                .get_referenced_tables()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        for upstream_name in &upstream_refs {
+            Self::dfs_upstream(schema, upstream_name, visited, order);
+        }
+        order.push(name.to_string());
+    }
+
+    /// Compute the uncommitted output delta for each transitively-upstream
+    /// matview, in topological order. Each upstream's circuit is fed both its
+    /// own base-table deltas and the output deltas of its already-processed
+    /// upstreams. Returns a map from matview name to that view's uncommitted
+    /// output delta.
+    fn compute_upstream_outputs(
+        &mut self,
+    ) -> Result<IOResult<rustc_hash::FxHashMap<String, Delta>>> {
+        let upstream_names = self.collect_upstream_view_names();
+        let mut outputs: rustc_hash::FxHashMap<String, Delta> = rustc_hash::FxHashMap::default();
+        if upstream_names.is_empty() {
+            return Ok(IOResult::Done(outputs));
+        }
+        for upstream_name in &upstream_names {
+            let upstream_arc = {
+                let schema = self.conn.schema.read();
+                let Some(arc) = schema.get_materialized_view(upstream_name) else {
+                    continue;
+                };
+                arc
+            };
+            let upstream_refs: Vec<String> = {
+                let upstream = upstream_arc.lock();
+                upstream
+                    .get_referenced_tables()
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect()
+            };
+            let mut sub_input = DeltaSet::new();
+            if let Some(up_tx_state) = self.conn.view_transaction_states.get(upstream_name) {
+                for (table_name, delta) in up_tx_state.get_table_deltas() {
+                    sub_input.insert(table_name, delta);
+                }
+            }
+            for ref_name in &upstream_refs {
+                if let Some(out_delta) = outputs.get(ref_name) {
+                    sub_input.insert(ref_name.clone(), out_delta.clone());
+                }
+            }
+            let mut upstream_guard = upstream_arc.lock();
+            let (output_delta, _is_full_result) = return_if_io!(upstream_guard
+                .execute_with_uncommitted(
+                    sub_input,
+                    self.pager.clone(),
+                    &mut self.execute_state,
+                    &self.conn,
+                ));
+            drop(upstream_guard);
+            outputs.insert(upstream_name.clone(), output_delta);
+        }
+        Ok(IOResult::Done(outputs))
     }
 
     /// Build the in-tx merged-and-sorted snapshot for an ORDER BY view.

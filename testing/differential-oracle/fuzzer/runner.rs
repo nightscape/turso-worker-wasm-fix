@@ -66,6 +66,11 @@ pub struct SimConfig {
     /// Use real file I/O (PlatformIO) instead of in-memory I/O (MemorySimIO).
     /// Enables pager/freelist code paths that only trigger with actual disk I/O.
     pub file_io: bool,
+    /// Probability (0.0–1.0) that a successful DML statement is immediately
+    /// re-executed verbatim on both databases. Catches idempotency bugs in
+    /// IVM (e.g., redundant UPDATE-to-same-value drops null-padded LEFT JOIN
+    /// rows from a matview).
+    pub redundant_dml_probability: f64,
 }
 
 impl Default for SimConfig {
@@ -86,6 +91,7 @@ impl Default for SimConfig {
             max_batch_size: 10,
             large_batch_probability: 0.0,
             file_io: false,
+            redundant_dml_probability: 0.0,
         }
     }
 }
@@ -674,6 +680,42 @@ impl Fuzzer {
                 )?;
             }
 
+            // Redundant DML: with some probability re-execute the same DML
+            // statement. Catches IVM idempotency bugs (e.g., redundant
+            // UPDATE-to-same-value drops null-padded LEFT JOIN rows).
+            let should_repeat = is_dml && self.config.redundant_dml_probability > 0.0 && {
+                let roll: f64 = self.rng.borrow_mut().next_u64() as f64 / u64::MAX as f64;
+                roll < self.config.redundant_dml_probability
+            };
+            if should_repeat {
+                executed_sql.push(format!("-- REDUNDANT REPEAT: {}", stmt.sql));
+                let turso_conn = Arc::clone(&self.turso_conn);
+                let sqlite_conn = &self.sqlite_conn;
+                let oracle_result = check_differential(&turso_conn, sqlite_conn, &schema, &stmt);
+                match oracle_result {
+                    OracleResult::Pass | OracleResult::Warning(_) => {
+                        stats.statements_executed += 1;
+                        executed_sql.push(stmt.sql.clone());
+                    }
+                    OracleResult::Fail(reason) => {
+                        stats.oracle_failures += 1;
+                        executed_sql.push(format!("-- FAILED REDUNDANT: {}", stmt.sql));
+                        tracing::error!(
+                            "Oracle failure on redundant DML at statement {i}: {reason}"
+                        );
+                        return Err(anyhow::anyhow!("Oracle failure (redundant): {reason}"));
+                    }
+                }
+                if !matview_info.is_empty() {
+                    self.verify_matviews_match(&matview_info, stats, executed_sql)?;
+                    self.verify_no_empty_cdc_batches(
+                        stats,
+                        executed_sql,
+                        &format!("redundant DML statement {i}: {}", stmt.sql),
+                    )?;
+                }
+            }
+
             if stmt.is_ddl {
                 schema = self
                     .introspect_and_verify_schemas(&matview_info)
@@ -1112,6 +1154,7 @@ mod tests {
             max_batch_size: 10,
             large_batch_probability: 0.0,
             file_io: false,
+            redundant_dml_probability: 0.0,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());

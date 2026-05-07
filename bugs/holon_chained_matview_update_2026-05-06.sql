@@ -1,18 +1,21 @@
--- Chained-matview UPDATE preflight (regression test for the
--- MatchCounter I/O re-entry fix in commit b17265d3).
+-- G4 reproducer: chained matview reads inside an open transaction miss
+-- uncommitted upstream deltas. Pre-fix (≤ commit f682709866bb), the
+-- focus_roots projection inside the txn does not see the post-UPDATE
+-- state of block_mv. Fixed in commit 7cf0a2e68a3a (".. IVM chained
+-- matview reads inside open transactions"); tests
+-- chained-matview-uncommitted-insert-propagates and
+-- chained-matview-uncommitted-holon-shape in matview-on-matview.sqltest.
 --
--- Holon split_block hits this shape: UPDATE block_raw.content for an
--- existing row, where block_raw is the source of a dual-LEFT-OUTER +
--- json_group_array + GROUP BY matview (block_mv), and a second matview
--- (focus_roots) JOINs block_mv against an unrelated table.
+-- Original problem report: bugs/holon_block_hydration_matview_gaps_2026-05-04.md.
+-- Holon symptom: split_block within a single PBT transition issues
+--   INSERT new_block + UPDATE block_raw.content for the original;
+-- the focus_roots row for the original block disappears, propagating
+-- to the LiveData<FocusRoot> mirror and then to user-visible
+-- editable_text widgets that race with the mirror.
 --
--- Status: as of 2026-05-06 this passes on @ (b17265d3) and FAILS
--- functionally on holon's then-pinned 81cef68c (manifests as
--- "MatchCounterOperator::eval called with Uninitialized state" which
--- the holon TursoBackend actor swallows via catch_unwind, leaving
--- the IVM state corrupt; downstream symptom is rows disappearing
--- from focus_roots — see holon memory note
--- pbt_focus_roots_split_block_ivm_drop.md).
+-- This repro wraps the four splits in a single explicit BEGIN/COMMIT
+-- so the chained read inside the txn fires the bug. The autocommit
+-- variant (each split = its own txn boundary) does *not* trigger.
 --
 -- Run with:  tursodb --experimental-views /tmp/holon_split_repro.db
 --   < bugs/holon_chained_matview_update_2026-05-06.sql
@@ -42,8 +45,7 @@ INSERT INTO block_raw (id, parent_id, content, sort_key) VALUES
 INSERT INTO block_tags (block_id, tag) VALUES ('block:1-4', 'urgent');
 INSERT INTO nav (region, doc_id) VALUES ('main', 'block:doc');
 
--- L1: holon's `block` matview shape (the case2b_two_left_agg from
--- holon_block_hydration_repro.sql, with sort_key projected).
+-- L1: holon's `block` matview shape (case2b_two_left_agg + sort_key).
 CREATE MATERIALIZED VIEW block_mv AS
 SELECT b.id, b.parent_id, b.content, b.sort_key,
   COALESCE(json_group_array(bt.tag)        FILTER (WHERE bt.tag        IS NOT NULL), '[]') AS tags,
@@ -62,29 +64,37 @@ JOIN block_mv b ON b.parent_id = n.doc_id;
 SELECT '--- INITIAL focus_roots (expect 2 rows: 1-4, tay) ---' AS marker;
 SELECT region, root_id FROM focus_roots ORDER BY root_id;
 
--- Repeated split_block shape: each split = INSERT new + UPDATE original.
--- Mirrors the holon PBT chain (4 SplitBlocks that produced the
--- focus_roots row drop on the pinned commit).
+-- The bug fires when the SELECT below runs INSIDE the same transaction
+-- that did the INSERT+UPDATE. Pre-fix, focus_roots' chained read of
+-- block_mv misses block_mv's uncommitted output delta — so the row for
+-- block:1-4 (and any other UPDATEd row) appears stale or missing.
+BEGIN;
+
 INSERT INTO block_raw (id, parent_id, content, sort_key) VALUES ('block:s1', 'block:doc', 'aaa', 'B5');
 UPDATE block_raw SET content = 'a' WHERE id = 'block:1-4';
 
-SELECT '--- After SPLIT #1 (expect 3 rows incl. block:1-4) ---' AS marker;
+SELECT '--- inside txn after SPLIT #1 (expect 3 rows incl. block:1-4) ---' AS marker;
 SELECT region, root_id FROM focus_roots ORDER BY root_id;
 
 INSERT INTO block_raw (id, parent_id, content, sort_key) VALUES ('block:s2', 'block:doc', 'a', 'B7');
 UPDATE block_raw SET content = '' WHERE id = 'block:1-4';
 
-SELECT '--- After SPLIT #2 (expect 4 rows incl. block:1-4) ---' AS marker;
+SELECT '--- inside txn after SPLIT #2 (expect 4 rows incl. block:1-4) ---' AS marker;
 SELECT region, root_id FROM focus_roots ORDER BY root_id;
 
 INSERT INTO block_raw (id, parent_id, content, sort_key) VALUES ('block:s3', 'block:doc', 'aa', 'B6');
 UPDATE block_raw SET content = '' WHERE id = 'block:s1';
 
-SELECT '--- After SPLIT #3 (expect 5 rows incl. block:1-4 and block:s1) ---' AS marker;
+SELECT '--- inside txn after SPLIT #3 (expect 5 rows incl. block:1-4 and block:s1) ---' AS marker;
 SELECT region, root_id FROM focus_roots ORDER BY root_id;
 
 INSERT INTO block_raw (id, parent_id, content, sort_key) VALUES ('block:s4', 'block:doc', 'final', 'B8');
 UPDATE block_raw SET content = 'fff' WHERE id = 'block:1-4';
 
-SELECT '--- After SPLIT #4 (expect 6 rows: 1-4, tay, s1, s2, s3, s4) ---' AS marker;
+SELECT '--- inside txn after SPLIT #4 (expect 6 rows: 1-4, tay, s1, s2, s3, s4) ---' AS marker;
+SELECT region, root_id FROM focus_roots ORDER BY root_id;
+
+COMMIT;
+
+SELECT '--- post-COMMIT focus_roots (expect 6 rows) ---' AS marker;
 SELECT region, root_id FROM focus_roots ORDER BY root_id;

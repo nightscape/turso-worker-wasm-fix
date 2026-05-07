@@ -14,7 +14,7 @@ is exactly what holon will use.
 | ~~**G0**~~ | ✅ **fixed** | dual `LEFT OUTER JOIN` + per-join `json_group_array` + `GROUP BY` — rows with empty junctions on both sides now appear correctly |
 | ~~G1~~ | ✅ **fixed** | `json_group_array(DISTINCT col) FILTER (WHERE …)` |
 | G2 | Open, non-blocking | Correlated `(SELECT json_group_array(c) FROM j WHERE fk = b.id)` in matview SELECT list. Now rejects with a **clear, actionable** error: *"Correlated scalar subqueries in materialized view SELECT lists are not yet supported by the IVM compiler. Rewrite as a LEFT OUTER JOIN with GROUP BY…"* |
-| **G4** | ⚠️ **NOT reproduced in isolation** on `b17265d3` (≈holon-pinned `f6827098`, diff is whitespace-only). holon's gpui PBT shows `block:1-4` disappearing from `focus_roots` after `split_block` UPDATEs `block_raw.content`; the SQL-only repro at `bugs/holon_chained_matview_update_2026-05-06.sql` does not surface the drop. Likely a holon-side concurrency interaction with the reactive watcher fleet, not a Turso IVM gap. |
+| ~~**G4**~~ | ✅ **fixed in `7cf0a2e68a3a`** | Chained matview reads inside an open transaction missed uncommitted upstream deltas. `apply_view_deltas` ran the topological cascade at COMMIT; the read path didn't, so `focus_roots` saw stale rows until COMMIT (and produced duplicates after). Fix walks transitively-upstream matview names DFS, feeds each `execute_with_uncommitted` with table_deltas + already-computed upstream outputs, injects results into the local circuit input keyed by upstream view name. Cache invalidation now sums `tx_state.len()` across the upstream chain. Found by the differential fuzzer (seed 12160730966503765661, `--batch-probability`); tests `chained-matview-uncommitted-insert-propagates` + `chained-matview-uncommitted-holon-shape` in `matview-on-matview.sqltest`. Repro: `bugs/holon_chained_matview_update_2026-05-06.sql`. |
 
 ## How this was verified
 
@@ -335,13 +335,15 @@ in the IVM compiler doesn't propagate the projected column through a
 table-aliased CTE base case when the source is itself a matview. Low
 priority; documented workaround above.
 
-## G4 — UPDATE through dual-LEFT chained matview drops rows *(NOT reproduced in isolation on b17265d3)*
+## G4 — chained matview reads inside open transactions miss uncommitted upstream deltas *(fixed in 7cf0a2e68a3a)*
 
-Surfaced 2026-05-06 by holon's gpui PBT. The Apr-2026 "split_block CDC
-drop" repro (`crates/holon/src/storage/turso_ivm_split_block_cdc_drop_repro.rs`)
-covered UPDATE through *recursive* matviews; this is the parallel
-question on the *non-recursive dual-LEFT + GROUP BY* shape used by
-`block` and the matviews chained on top of it.
+Surfaced 2026-05-06 by holon's gpui PBT, found 2026-05-07 by the
+differential fuzzer (seed `12160730966503765661`,
+`--batch-probability`). The Apr-2026 "split_block CDC drop" repro
+(`crates/holon/src/storage/turso_ivm_split_block_cdc_drop_repro.rs`)
+covered UPDATE through *recursive* matviews; this is the parallel gap
+for *non-recursive dual-LEFT + GROUP BY* matviews chained downstream
+when reads share a transaction with the writes they depend on.
 
 ### Pattern
 
@@ -352,57 +354,65 @@ question on the *non-recursive dual-LEFT + GROUP BY* shape used by
 3. `focus_roots` is a matview that JOINs `block` against an unrelated
    table (matches the prod focus_roots SQL: `JOIN block AS b ON
    b.parent_id = nh.block_id`).
-4. `UPDATE block_raw SET content = '...' WHERE id = X` is issued
-   (holon's `split_block` does this via `set_field`).
+4. Inside one transaction: `INSERT INTO block_raw …` + `UPDATE
+   block_raw SET content = '…' WHERE id = X` + `SELECT … FROM
+   focus_roots …`.
 
-### Holon symptom
+### Symptom (pre-fix)
 
-After 1–4 such UPDATEs, the row for `X` disappears from `focus_roots`
-in the holon PBT. Confirmed by the truth-check at
-`crates/holon-integration-tests/src/pbt/sut.rs` (~line 3970), which
-queries `focus_roots` directly and the row is not there. The parallel
-`[inv1 WARN] Missing in live_blocks` confirms `block_raw` still holds
-the row, so the drop is in the matview chain.
+`SELECT FROM focus_roots` inside the transaction misses both the
+inserted row and the post-UPDATE state of `X`. Holon's PBT issues
+all of split_block's writes inside one transaction and queries
+focus_roots-bound watchers within the same window; the watchers see
+the stale state and the row appears to "disappear". Post-COMMIT, the
+matview also produces duplicate rows for in-flight rows because the
+cascade re-runs without correctly subtracting prior in-txn outputs.
 
-### Isolated SQL repro: NOT REPRODUCED on `b17265d3`
+### Root cause
 
-`bugs/holon_chained_matview_update_2026-05-06.sql` runs four
-INSERT-new + UPDATE-existing pairs (the production split_block shape)
-against `block_mv` + `focus_roots` and prints `focus_roots` after each.
+`apply_view_deltas` ran the topological cascade at COMMIT, but the
+read path through `MaterializedViewCursor::ensure_tx_changes_computed`
+didn't walk upstream matview deltas. So a `focus_roots` read inside
+the txn fed its circuit input only the local `table_deltas`, not the
+chain of `block` matview's uncommitted output deltas it depends on.
 
-```
---- After SPLIT #4 (expect 6 rows: 1-4, tay, s1, s2, s3, s4) ---
-main | block:1-4   ← present
-main | block:s1
-main | block:s2
-main | block:s3
-main | block:s4
-main | block:tay
-```
+### Fix (commit `7cf0a2e68a3a`)
 
-All four splits leave `block:1-4` in place. `b17265d3` and the
-holon-pinned `f682709866bb` differ only in whitespace
-(`take_emit_r_transitions` signature reformatted) on
-`core/incremental/match_counter_operator.rs` — they're functionally
-identical. So the upstream IVM is **not** dropping rows on this shape.
+`MaterializedViewCursor::ensure_tx_changes_computed` now walks
+transitively-upstream matview names (DFS, deepest first), feeds each
+upstream's `execute_with_uncommitted` its own `table_deltas` plus the
+already-computed upstream outputs, and injects the resulting output
+deltas into the local circuit's input keyed by the upstream view
+name. Cache invalidation sums `tx_state.len()` across the whole
+upstream chain so a recompute fires when any upstream's tx_state
+grows even if the local stays empty.
 
-### Conclusion: holon-side investigation needed
+### Verification
 
-The PBT-visible drop is *not* explained by the SQL-only repro above.
-Likely interactions the SQL repro doesn't capture:
+`bugs/holon_chained_matview_update_2026-05-06.sql` now wraps the four
+splits in `BEGIN/COMMIT`. On the unfixed binary the inside-txn
+`SELECT region, root_id FROM focus_roots` returns the initial 2 rows
+throughout, never the expected 3, 4, 5, 6; post-COMMIT it returns 9
+rows with duplicates. On the fixed binary all expected counts match.
+Upstream tests: `chained-matview-uncommitted-insert-propagates` and
+`chained-matview-uncommitted-holon-shape` in
+`matview-on-matview.sqltest` (both fail before, pass after).
 
-- Concurrent reactive watchers (holon spins up many `query_and_watch`
-  streams that hold their own per-stream IVM state; an UPDATE may race
-  with watcher recompute).
-- The `find_document_uri` follow-up read in
-  `sql_operation_provider.rs::set_field` after the UPDATE.
-- The `EventKind::FieldsChanged` publish into the event bus during
-  the UPDATE window.
-- The `_change_origin` column writes from the Loro reconcile path.
+### Holon-side verification
 
-Next step: capture the actual SQL trace from a failing PBT run and
-mirror that load (multiple connections, watchers, follow-up reads)
-into the SQL repro. If that surfaces the drop, it's still a Turso
-issue but a different one (concurrency / watcher recompute).
-Otherwise, the bug is in holon's CDC delivery / LiveData mirror
-wiring.
+After bumping holon's pin to `7cf0a2e68a3a`, the gpui PBT no longer
+emits `[inv1 WARN] Missing in live_blocks: [block:1-4]`, no
+`inv-focus-roots WARN`, no `focus_roots mismatch` panic across 20
+unseeded cases. The truth-check pattern at
+`crates/holon-integration-tests/src/pbt/sut.rs:~3970` stays useful
+as a regression gate: it queries the matview directly and downgrades
+LiveData mirror lag, but keeps a panic for matview-state divergence.
+
+### Original (autocommit) repro: doesn't trigger
+
+The first iteration of the repro ran each split as its own
+autocommit statement. That doesn't fire the bug because every
+statement boundary forces the cascade through `apply_view_deltas`.
+The bug only appears when reads share a transaction with the writes
+they depend on — which the differential fuzzer eventually
+discovered via `--batch-probability`.
