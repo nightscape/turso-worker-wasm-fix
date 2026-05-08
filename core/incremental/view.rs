@@ -267,6 +267,34 @@ impl ViewTransactionState {
     pub fn len(&self) -> usize {
         self.table_deltas.lock().values().map(|d| d.len()).sum()
     }
+
+    /// Capture per-table delta lengths for later statement-level rollback.
+    /// Returns a snapshot that records how many `changes` each table delta has
+    /// at the moment of the call. Pass to `rollback_to` to discard any deltas
+    /// appended after the snapshot was taken.
+    pub fn snapshot_lengths(&self) -> HashMap<String, usize> {
+        self.table_deltas
+            .lock()
+            .iter()
+            .map(|(table, delta)| (table.clone(), delta.changes.len()))
+            .collect()
+    }
+
+    /// Truncate each table delta back to the lengths recorded in `snapshot`.
+    /// Tables absent from the snapshot are dropped entirely (they were created
+    /// after the snapshot). The output delta is cleared since it is rebuilt
+    /// from input deltas at commit time.
+    pub fn rollback_to(&self, snapshot: &HashMap<String, usize>) {
+        let mut deltas = self.table_deltas.lock();
+        deltas.retain(|table, delta| match snapshot.get(table) {
+            Some(&len) => {
+                delta.changes.truncate(len);
+                !delta.changes.is_empty() || len > 0
+            }
+            None => false,
+        });
+        *self.output_delta.lock() = None;
+    }
 }
 
 /// Container for all view transaction states within a connection.
@@ -319,6 +347,29 @@ impl AllViewsTxState {
     /// Get all view names that have transaction states
     pub fn get_view_names(&self) -> Vec<String> {
         self.states.lock().keys().cloned().collect()
+    }
+
+    /// Snapshot the current per-view, per-table delta lengths so that a
+    /// failed statement can roll back its partial deltas via `rollback_to`.
+    pub fn snapshot_lengths(&self) -> HashMap<String, HashMap<String, usize>> {
+        self.states
+            .lock()
+            .iter()
+            .map(|(view, state)| (view.clone(), state.snapshot_lengths()))
+            .collect()
+    }
+
+    /// Restore each view's deltas to the lengths captured in `snapshot`.
+    /// Views created after the snapshot are removed entirely.
+    pub fn rollback_to(&self, snapshot: &HashMap<String, HashMap<String, usize>>) {
+        let mut states = self.states.lock();
+        states.retain(|view, state| match snapshot.get(view) {
+            Some(view_snapshot) => {
+                state.rollback_to(view_snapshot);
+                true
+            }
+            None => false,
+        });
     }
 }
 

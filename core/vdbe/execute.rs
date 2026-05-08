@@ -4103,6 +4103,10 @@ pub fn op_auto_commit(
                 }
                 conn.rollback_attached_wal_txns();
                 conn.rollback_temp_schema();
+                // Drop any uncommitted IVM deltas. They reference table state that
+                // is now rolled back; merging them at the next commit would corrupt
+                // the matview btree.
+                conn.view_transaction_states.clear();
                 conn.set_tx_state(TransactionState::None);
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_cdc_transaction_id(-1);

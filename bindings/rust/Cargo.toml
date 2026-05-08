@@ -55,9 +55,6 @@ required-features = ["sync"]
 [[example]]
 name = "concurrent_writes"
 
-[[example]]
-name = "matview_first_open_partial"
-
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

@@ -3605,9 +3605,7 @@ impl DbspCompiler {
             // complex sub-expression as a temp column and then rewrites *both*
             // sides of an AND/OR to reference that one temp column — silently
             // dropping every other null-check predicate in a compound WHERE.
-            LogicalExpr::IsNull { expr, .. }
-                if matches!(expr.as_ref(), LogicalExpr::Column(_)) =>
-            {
+            LogicalExpr::IsNull { expr, .. } if matches!(expr.as_ref(), LogicalExpr::Column(_)) => {
                 false
             }
 

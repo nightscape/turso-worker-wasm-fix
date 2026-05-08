@@ -759,6 +759,12 @@ pub struct ProgramState {
     pub(crate) is_active_write: bool,
     /// Whether begin_statement was called (savepoint + FK bookkeeping active).
     has_stmt_transaction: bool,
+    /// Snapshot of `connection.view_transaction_states` delta lengths captured
+    /// when this statement opened its subtransaction. On RollbackSavepoint, the
+    /// states are truncated back to these lengths so partial IVM deltas from a
+    /// failed UPDATE/INSERT/DELETE don't leak into the matview at commit time.
+    view_tx_state_savepoint:
+        Option<rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<String, usize>>>,
     pub n_change: AtomicI64,
     pub n_total_change: AtomicI64,
 }
@@ -821,6 +827,7 @@ impl ProgramState {
             uses_subjournal: false,
             is_active_write: false,
             has_stmt_transaction: false,
+            view_tx_state_savepoint: None,
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
@@ -1074,6 +1081,15 @@ impl ProgramState {
 
         self.has_stmt_transaction = true;
 
+        // Snapshot the per-view, per-table delta lengths. If this statement
+        // aborts (e.g. UNIQUE constraint), end_statement(RollbackSavepoint)
+        // truncates back to these lengths so partial IVM deltas don't leak
+        // into the matview at commit time.
+        if self.view_tx_state_savepoint.is_none() {
+            self.view_tx_state_savepoint =
+                Some(connection.view_transaction_states.snapshot_lengths());
+        }
+
         // Store the deferred foreign key violations counter at the start of the statement.
         // This is used to ensure that if an interactive transaction had deferred FK violations and a statement subtransaction rolls back,
         // the deferred FK violations are not lost.
@@ -1108,6 +1124,19 @@ impl ProgramState {
             return Ok(());
         }
         self.has_stmt_transaction = false;
+
+        // Apply or discard the IVM tx-state savepoint that was taken in
+        // begin_statement. ReleaseSavepoint commits the per-statement deltas
+        // by simply forgetting the snapshot; RollbackSavepoint truncates each
+        // delta back to its pre-statement length so partial rows from a
+        // failed UPDATE/INSERT/DELETE don't survive into the matview.
+        if let Some(view_savepoint) = self.view_tx_state_savepoint.take() {
+            if matches!(end_statement, EndStatement::RollbackSavepoint) {
+                connection
+                    .view_transaction_states
+                    .rollback_to(&view_savepoint);
+            }
+        }
 
         // Drain attached pagers upfront so we can clean them up regardless of path.
         let attached_pagers: Vec<Arc<Pager>> = self.attached_savepoint_pagers.drain(..).collect();

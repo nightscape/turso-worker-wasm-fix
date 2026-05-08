@@ -26,6 +26,7 @@ mod test_ivm_recursive_cte_update_cdc;
 mod test_ivm_selfjoin_where;
 mod test_ivm_stale_matview_reopen;
 mod test_ivm_tx_insert_or_replace;
+mod test_ivm_update_abort_rollback;
 mod test_match_counter_uninitialized_repro;
 mod test_materialized_subquery;
 mod test_read_path;
