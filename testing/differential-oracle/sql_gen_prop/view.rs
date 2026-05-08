@@ -120,6 +120,18 @@ enum ViewSelectKind {
     /// own MatchCounterOperator, doubling the chance of an I/O-yielding read
     /// in a single commit.
     DualLeftJoin,
+    /// SELECT t1.col, json_array_length(json_group_array(t2.col) FILTER (WHERE t2.col IS NOT NULL))
+    ///   FROM t1 LEFT JOIN t2 ON t1.pk = t2.fk GROUP BY t1.pk
+    /// Exercises the multiset-tracked aggregate (`AggregateOperator`'s
+    /// `json_array_states`) over LEFT JOIN deltas. Wrapping in
+    /// `json_array_length` keeps oracle comparison deterministic (an integer)
+    /// while still routing every insert/delete through the multiset.
+    LeftJoinAggregate,
+    /// Same as `LeftJoinAggregate` but with two independent LEFT JOINs on the
+    /// outer table — directly mirrors holon's `block` matview shape and is
+    /// the only path that reaches the dual-MatchCounter + dual-FILTER aggregate
+    /// state observed in the `json_group_array multiset went negative` bug.
+    DualLeftJoinAggregate,
     /// SELECT t1.* FROM t1 JOIN t2 ON t1.pk = t2.fk WHERE t2.col IS NOT NULL
     QualifiedStarJoin,
     /// SELECT c0, c1 FROM t1 UNION ALL SELECT c0, c1 FROM t2
@@ -197,6 +209,8 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                 kinds.push(Just(ViewSelectKind::Join));
                 kinds.push(Just(ViewSelectKind::LeftJoin));
                 kinds.push(Just(ViewSelectKind::DualLeftJoin));
+                kinds.push(Just(ViewSelectKind::LeftJoinAggregate));
+                kinds.push(Just(ViewSelectKind::DualLeftJoinAggregate));
                 kinds.push(Just(ViewSelectKind::QualifiedStarJoin));
                 kinds.push(Just(ViewSelectKind::UnionAll));
                 kinds.push(Just(ViewSelectKind::UnionAllJoin));
@@ -457,6 +471,103 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                                         ColumnDef::new("lcol", t1_col_def.data_type.clone()),
                                         ColumnDef::new("acol", ta_col_def.data_type.clone()),
                                         ColumnDef::new("bcol", tb_col_def.data_type.clone()),
+                                    ],
+                                ))
+                            },
+                        )
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::LeftJoinAggregate => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table.clone();
+                    proptest::sample::select(all)
+                        .prop_filter_map(
+                            "need different table for left join aggregate",
+                            move |t2| {
+                                if t2.name == t1.name {
+                                    return None;
+                                }
+                                let t1_col = t1.columns.first()?.name.clone();
+                                let t2_col = t2.columns.first()?.name.clone();
+                                let t1_name = t1.qualified_name();
+                                let t2_name = t2.qualified_name();
+                                let t1_col_def = t1.columns.first()?.clone();
+                                Some((
+                                    format!(
+                                        "SELECT {t1_name}.{t1_col} AS gid, \
+                                         COALESCE(json_array_length(json_group_array({t2_name}.{t2_col}) \
+                                                  FILTER (WHERE {t2_name}.{t2_col} IS NOT NULL)), 0) AS jcnt \
+                                         FROM {t1_name} LEFT JOIN {t2_name} \
+                                         ON {t1_name}.{t1_col} = {t2_name}.{t2_col} \
+                                         GROUP BY {t1_name}.{t1_col}"
+                                    ),
+                                    vec![
+                                        ColumnDef::new("gid", t1_col_def.data_type.clone()),
+                                        ColumnDef::new("jcnt", DataType::Integer),
+                                    ],
+                                ))
+                            },
+                        )
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::DualLeftJoinAggregate => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table.clone();
+                    let all_for_inner = all.clone();
+                    proptest::sample::select(all)
+                        .prop_flat_map(move |ta| {
+                            let all_inner = all_for_inner.clone();
+                            proptest::sample::select(all_inner)
+                                .prop_map(move |tb| (ta.clone(), tb))
+                        })
+                        .prop_filter_map(
+                            "need three distinct tables for dual LEFT JOIN aggregate",
+                            move |(ta, tb)| {
+                                if ta.name == t1.name
+                                    || tb.name == t1.name
+                                    || ta.name == tb.name
+                                {
+                                    return None;
+                                }
+                                let t1_col = t1.columns.first()?.name.clone();
+                                let ta_col = ta.columns.first()?.name.clone();
+                                let tb_col = tb.columns.first()?.name.clone();
+                                let t1_name = t1.qualified_name();
+                                let ta_name = ta.qualified_name();
+                                let tb_name = tb.qualified_name();
+                                let t1_col_def = t1.columns.first()?.clone();
+                                Some((
+                                    format!(
+                                        "SELECT {t1_name}.{t1_col} AS gid, \
+                                         COALESCE(json_array_length(json_group_array({ta_name}.{ta_col}) \
+                                                  FILTER (WHERE {ta_name}.{ta_col} IS NOT NULL)), 0) AS jacnt, \
+                                         COALESCE(json_array_length(json_group_array({tb_name}.{tb_col}) \
+                                                  FILTER (WHERE {tb_name}.{tb_col} IS NOT NULL)), 0) AS jbcnt \
+                                         FROM {t1_name} \
+                                         LEFT JOIN {ta_name} ON {t1_name}.{t1_col} = {ta_name}.{ta_col} \
+                                         LEFT JOIN {tb_name} ON {t1_name}.{t1_col} = {tb_name}.{tb_col} \
+                                         GROUP BY {t1_name}.{t1_col}"
+                                    ),
+                                    vec![
+                                        ColumnDef::new("gid", t1_col_def.data_type.clone()),
+                                        ColumnDef::new("jacnt", DataType::Integer),
+                                        ColumnDef::new("jbcnt", DataType::Integer),
                                     ],
                                 ))
                             },

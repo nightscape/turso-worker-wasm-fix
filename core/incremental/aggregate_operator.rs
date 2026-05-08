@@ -1855,6 +1855,15 @@ impl AggregateOperator {
                     "AggregateOperator expects right_delta to be empty"
                 );
 
+                // Upstream LEFT JOIN circuits emit the three-way DBSP sum
+                // (δL⋈R + L⋈δR + δL⋈δR) which produces the same projected row
+                // multiple times with opposing weights for cells unaffected by
+                // the actual change. Without consolidation, processing those
+                // entries one at a time can drive a multiset-tracked aggregate
+                // (json_group_array / group_concat) below zero before the
+                // matching insert lands, tripping the apply_delta assertion.
+                deltas.left.consolidate();
+
                 if deltas.left.changes.is_empty() {
                     *state = EvalState::Done;
                     return Ok(IOResult::Done((Delta::new(), HashMap::default())));
