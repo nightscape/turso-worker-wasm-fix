@@ -258,9 +258,18 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                     let cmp_filter_col_def = filterable_defs[cmp_filter_idx].clone();
                     let isnull_filter_col = filterable[isnull_filter_idx].clone();
                     let output_columns = table_col_defs[..num_cols].to_vec();
+                    // Pick a second filterable column distinct from the first when available,
+                    // for compound predicates that AND two NULL checks.
+                    let second_filter_col: Option<String> = filterable
+                        .iter()
+                        .find(|c| c.as_str() != isnull_filter_col.as_str())
+                        .cloned();
+                    let has_second = second_filter_col.is_some();
                     // Generate different WHERE filter styles:
                     // 0 = IS NOT NULL (original), 1 = != literal, 2 = < literal
-                    (0u32..3).prop_map(move |filter_kind| {
+                    // 3..=6 = compound NULL-check AND (only when a second filterable col exists)
+                    let max_kind = if has_second { 7u32 } else { 3u32 };
+                    (0u32..max_kind).prop_map(move |filter_kind| {
                         let where_clause = match filter_kind {
                             1 => {
                                 let literal = comparison_literal(&cmp_filter_col_def.data_type);
@@ -269,6 +278,24 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                             2 => {
                                 let literal = comparison_literal(&cmp_filter_col_def.data_type);
                                 format!("{cmp_filter_col} < {literal}")
+                            }
+                            3 => {
+                                let other = second_filter_col.clone().unwrap();
+                                format!("{isnull_filter_col} IS NOT NULL AND {other} IS NOT NULL")
+                            }
+                            4 => {
+                                let other = second_filter_col.clone().unwrap();
+                                format!("{isnull_filter_col} IS NULL AND {other} IS NOT NULL")
+                            }
+                            5 => {
+                                let other = second_filter_col.clone().unwrap();
+                                format!("{isnull_filter_col} IS NOT NULL AND {other} IS NULL")
+                            }
+                            6 => {
+                                let other = second_filter_col.clone().unwrap();
+                                format!(
+                                    "({isnull_filter_col} IS NOT NULL) AND ({other} IS NOT NULL)"
+                                )
                             }
                             _ => format!("{isnull_filter_col} IS NOT NULL"),
                         };
