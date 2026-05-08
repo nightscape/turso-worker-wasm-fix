@@ -23,12 +23,20 @@ enum SeekState {
     Seek {
         /// The row we are trying to find
         target: i64,
+        /// The user's original target rowid; survives IO yields so the
+        /// resume path can reconstruct it instead of using a sentinel.
+        /// Required by `process_btree_changes`'s `zset.seek(target_rowid)`
+        /// to filter matches against the user's intent — separate from
+        /// `target`, which advances each iteration.
+        original_target_rowid: i64,
     },
 
     /// Btree seek returned TryAdvance, now advancing with next()/prev()
     Advancing {
         /// The row we are trying to find
         target: i64,
+        /// User's original target rowid (see Seek::original_target_rowid).
+        original_target_rowid: i64,
         /// The seek operation (determines direction of advance)
         op: SeekOp,
     },
@@ -526,14 +534,23 @@ impl MaterializedViewCursor {
         };
 
         if let Some(target) = new_target {
-            self.seek_state = SeekState::Seek { target };
+            self.seek_state = SeekState::Seek {
+                target,
+                original_target_rowid: target_rowid,
+            };
         } else {
             self.seek_state = SeekState::Done;
         }
         Ok(IOResult::Done(()))
     }
 
-    /// Internal seek implementation that doesn't check preconditions
+    /// Internal seek implementation that doesn't check preconditions.
+    ///
+    /// `target_rowid` is the user's original GT/GE/LT/LE bound. It is
+    /// captured into `seek_state` on the Init→Seek transition so it
+    /// survives IO yields and resumes — callers that resume must NOT
+    /// rely on the parameter being meaningful (it is only read when we
+    /// transition out of Init).
     fn do_seek(&mut self, target_rowid: i64, op: SeekOp) -> Result<IOResult<SeekResult>> {
         loop {
             // Process state machine - need to handle mutable borrow carefully
@@ -542,10 +559,15 @@ impl MaterializedViewCursor {
                     self.current_row = None;
                     self.seek_state = SeekState::Seek {
                         target: target_rowid,
+                        original_target_rowid: target_rowid,
                     };
                 }
-                SeekState::Seek { target } => {
+                SeekState::Seek {
+                    target,
+                    original_target_rowid,
+                } => {
                     let target = *target;
+                    let original_target_rowid = *original_target_rowid;
                     let btree_result =
                         return_if_io!(self.btree_cursor.seek(SeekKey::TableRowId(target), op));
 
@@ -555,13 +577,22 @@ impl MaterializedViewCursor {
                             // Transition to Advancing state before calling next/prev.
                             // This ensures that if next/prev returns IO, we resume in
                             // Advancing state and don't redundantly call seek again.
-                            self.seek_state = SeekState::Advancing { target, op };
+                            self.seek_state = SeekState::Advancing {
+                                target,
+                                original_target_rowid,
+                                op,
+                            };
                             continue;
                         }
                         SeekResult::NotFound => Vec::new(),
                     };
 
-                    return_if_io!(self.process_btree_changes(target, target_rowid, op, changes));
+                    return_if_io!(self.process_btree_changes(
+                        target,
+                        original_target_rowid,
+                        op,
+                        changes
+                    ));
 
                     // Check if we're done or need to continue seeking
                     if matches!(self.seek_state, SeekState::Done) {
@@ -574,8 +605,13 @@ impl MaterializedViewCursor {
                     }
                     // Otherwise state is Seek with new target, loop continues
                 }
-                SeekState::Advancing { target, op } => {
+                SeekState::Advancing {
+                    target,
+                    original_target_rowid,
+                    op,
+                } => {
                     let target = *target;
+                    let original_target_rowid = *original_target_rowid;
                     let op = *op;
 
                     // Cursor is positioned at the leaf but current entry doesn't match.
@@ -591,7 +627,12 @@ impl MaterializedViewCursor {
                     // read_btree_delta_entry handles the case where cursor is at end
                     let changes = return_if_io!(self.read_btree_delta_entry());
 
-                    return_if_io!(self.process_btree_changes(target, target_rowid, op, changes));
+                    return_if_io!(self.process_btree_changes(
+                        target,
+                        original_target_rowid,
+                        op,
+                        changes
+                    ));
 
                     // Check if we're done or need to continue seeking
                     if matches!(self.seek_state, SeekState::Done) {
@@ -669,7 +710,10 @@ impl MaterializedViewCursor {
             self.seek_state,
             SeekState::Seek { .. } | SeekState::Advancing { .. }
         ) {
-            // target is ignored when resuming
+            // The `target_rowid` argument is ignored on resume — the
+            // do_seek state machine reads its target from `seek_state`
+            // (both the iteration target and the user's original
+            // `original_target_rowid`).
             let result = return_if_io!(self.do_seek(0, SeekOp::GT));
             return Ok(IOResult::Done(result == SeekResult::Found));
         }
