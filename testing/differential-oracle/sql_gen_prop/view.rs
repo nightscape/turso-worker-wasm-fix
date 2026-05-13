@@ -132,6 +132,13 @@ enum ViewSelectKind {
     /// the only path that reaches the dual-MatchCounter + dual-FILTER aggregate
     /// state observed in the `json_group_array multiset went negative` bug.
     DualLeftJoinAggregate,
+    /// Same as `DualLeftJoinAggregate` but groups by ALL outer-table columns
+    /// rather than a single key column. Wide GROUP BY blows up the DBSP
+    /// state-index key, making `AggregateOperator`'s `FetchKey` seek hit
+    /// `SeekResult::TryAdvance` at leaf-page boundaries; that path was
+    /// previously treated as `NotFound`, silently rebuilding the multiset
+    /// from scratch (holon `block` matview drift, 2026-05-13).
+    WideGroupByDualLeftJoinAggregate,
     /// SELECT t1.* FROM t1 JOIN t2 ON t1.pk = t2.fk WHERE t2.col IS NOT NULL
     QualifiedStarJoin,
     /// SELECT c0, c1 FROM t1 UNION ALL SELECT c0, c1 FROM t2
@@ -211,6 +218,7 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                 kinds.push(Just(ViewSelectKind::DualLeftJoin));
                 kinds.push(Just(ViewSelectKind::LeftJoinAggregate));
                 kinds.push(Just(ViewSelectKind::DualLeftJoinAggregate));
+                kinds.push(Just(ViewSelectKind::WideGroupByDualLeftJoinAggregate));
                 kinds.push(Just(ViewSelectKind::QualifiedStarJoin));
                 kinds.push(Just(ViewSelectKind::UnionAll));
                 kinds.push(Just(ViewSelectKind::UnionAllJoin));
@@ -569,6 +577,76 @@ fn create_view_inner(schema: &Schema, materialized: bool) -> BoxedStrategy<Creat
                                         ColumnDef::new("jacnt", DataType::Integer),
                                         ColumnDef::new("jbcnt", DataType::Integer),
                                     ],
+                                ))
+                            },
+                        )
+                        .prop_map(move |(select_sql, output_columns)| CreateViewStatement {
+                            materialized,
+                            if_not_exists,
+                            view_name: view_name.clone(),
+                            columns: vec![],
+                            select_sql,
+                            output_columns,
+                        })
+                        .boxed()
+                }
+                ViewSelectKind::WideGroupByDualLeftJoinAggregate => {
+                    let all = (*all_sources_inner).clone();
+                    let t1 = table.clone();
+                    let t1_cols_for_outer = table_col_defs.clone();
+                    let all_for_inner = all.clone();
+                    proptest::sample::select(all)
+                        .prop_flat_map(move |ta| {
+                            let all_inner = all_for_inner.clone();
+                            proptest::sample::select(all_inner)
+                                .prop_map(move |tb| (ta.clone(), tb))
+                        })
+                        .prop_filter_map(
+                            "need three distinct tables for wide GROUP BY dual LEFT JOIN aggregate",
+                            move |(ta, tb)| {
+                                if ta.name == t1.name
+                                    || tb.name == t1.name
+                                    || ta.name == tb.name
+                                {
+                                    return None;
+                                }
+                                let t1_col = t1.columns.first()?.name.clone();
+                                let ta_col = ta.columns.first()?.name.clone();
+                                let tb_col = tb.columns.first()?.name.clone();
+                                let t1_name = t1.qualified_name();
+                                let ta_name = ta.qualified_name();
+                                let tb_name = tb.qualified_name();
+
+                                // Project & GROUP BY every column of the outer
+                                // table so the DBSP state-index key spans many
+                                // bytes — needed to reach the TryAdvance leaf
+                                // boundary in AggregateOperator's FetchKey seek.
+                                let outer_cols: Vec<String> = t1_cols_for_outer
+                                    .iter()
+                                    .map(|c| format!("{t1_name}.{}", c.name))
+                                    .collect();
+                                let outer_cols_csv = outer_cols.join(", ");
+
+                                let mut output_columns: Vec<ColumnDef> = t1_cols_for_outer
+                                    .iter()
+                                    .map(|c| ColumnDef::new(&c.name, c.data_type.clone()))
+                                    .collect();
+                                output_columns.push(ColumnDef::new("jacnt", DataType::Integer));
+                                output_columns.push(ColumnDef::new("jbcnt", DataType::Integer));
+
+                                Some((
+                                    format!(
+                                        "SELECT {outer_cols_csv}, \
+                                         COALESCE(json_array_length(json_group_array({ta_name}.{ta_col}) \
+                                                  FILTER (WHERE {ta_name}.{ta_col} IS NOT NULL)), 0) AS jacnt, \
+                                         COALESCE(json_array_length(json_group_array({tb_name}.{tb_col}) \
+                                                  FILTER (WHERE {tb_name}.{tb_col} IS NOT NULL)), 0) AS jbcnt \
+                                         FROM {t1_name} \
+                                         LEFT JOIN {ta_name} ON {t1_name}.{t1_col} = {ta_name}.{ta_col} \
+                                         LEFT JOIN {tb_name} ON {t1_name}.{t1_col} = {tb_name}.{tb_col} \
+                                         GROUP BY {outer_cols_csv}"
+                                    ),
+                                    output_columns,
                                 ))
                             },
                         )

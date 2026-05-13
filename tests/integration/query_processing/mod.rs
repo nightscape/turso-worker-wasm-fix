@@ -5,6 +5,7 @@ mod test_ephemeral_cleanup;
 mod test_hash_join_materialization;
 mod test_ivm_aggregate_filter;
 mod test_ivm_array_aggregation;
+mod test_ivm_block_matview_drift;
 mod test_ivm_btree_overflow;
 mod test_ivm_cdc_callback_after_ddl;
 mod test_ivm_cdc_matview_before_data;

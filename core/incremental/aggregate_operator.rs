@@ -699,13 +699,25 @@ impl AggregateEvalState {
                             SeekOp::GE { eq_only: true }
                         ));
 
-                        let rowid = if matches!(seek_result, SeekResult::Found) {
-                            // Found in index, get the table rowid
-                            // The btree code handles extracting the rowid from the index record for has_rowid indexes
-                            return_if_io!(cursors.index_cursor.rowid())
-                        } else {
-                            // Not found in index, no existing state
-                            None
+                        // Even with eq_only:true, the btree may return TryAdvance when
+                        // the candidate entry sits past the current leaf page boundary —
+                        // we must advance the cursor and recheck before concluding the
+                        // entry is absent, otherwise the existing aggregate state is
+                        // silently dropped on the next delta and the multiset is
+                        // rebuilt from scratch, losing any FILTER-passing values.
+                        // Same bug class as the JoinOperator TryAdvance fix in
+                        // join_operator.rs:read_next_join_row.
+                        let rowid = match seek_result {
+                            SeekResult::Found => return_if_io!(cursors.index_cursor.rowid()),
+                            SeekResult::TryAdvance => {
+                                return_if_io!(cursors.index_cursor.next());
+                                if cursors.index_cursor.has_record() {
+                                    return_if_io!(cursors.index_cursor.rowid())
+                                } else {
+                                    None
+                                }
+                            }
+                            SeekResult::NotFound => None,
                         };
 
                         // Always transition to FetchAggregateState
@@ -3150,8 +3162,19 @@ impl FetchDistinctState {
                         SeekOp::GE { eq_only: true }
                     ));
 
-                    // Early exit if not found in index
-                    if !matches!(seek_result, SeekResult::Found) {
+                    // eq_only:true seeks can still return TryAdvance when the
+                    // candidate sits past the current leaf page boundary; advance
+                    // and re-check before deciding the entry is absent. Same
+                    // pattern as FetchKey above.
+                    let found = match seek_result {
+                        SeekResult::Found => true,
+                        SeekResult::TryAdvance => {
+                            return_if_io!(cursors.index_cursor.next());
+                            cursors.index_cursor.has_record()
+                        }
+                        SeekResult::NotFound => false,
+                    };
+                    if !found {
                         let groups = std::mem::take(groups_to_fetch);
                         let values = std::mem::take(values_to_fetch);
                         *self = FetchDistinctState::FetchGroup {
