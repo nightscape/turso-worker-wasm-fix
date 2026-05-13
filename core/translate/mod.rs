@@ -512,6 +512,10 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Optimize { .. } => "optimize",
         ast::Stmt::CreateSequence { .. } => "create_sequence",
         ast::Stmt::DropSequence { .. } => "drop_sequence",
+        ast::Stmt::RefreshMaterializedView { .. } => "refresh_materialized_view",
+        ast::Stmt::CreateServer(_) => "create_server",
+        ast::Stmt::CreateForeignTable(_) => "create_foreign_table",
+        ast::Stmt::DropServer { .. } => "drop_server",
     }
 }
 
