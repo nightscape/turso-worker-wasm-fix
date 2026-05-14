@@ -9806,7 +9806,7 @@ pub mod test {
         {
             let pager = conn2.pager.load();
             let wal = pager.wal.as_ref().unwrap();
-            wal.begin_write_tx().unwrap();
+            wal.begin_write_tx(WalAutoActions::all_enabled()).unwrap();
         }
         {
             let pager = conn2.pager.load();

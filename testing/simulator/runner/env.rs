@@ -1015,11 +1015,13 @@ mod tests {
 
     fn shadow_tables_mut<'a>(
         commited_tables: &'a mut Vec<Table>,
+        commited_views: &'a mut Vec<View>,
         transaction_tables: &'a mut Option<TransactionTables>,
         sequences: &'a mut Vec<ShadowSequence>,
     ) -> ShadowTablesMut<'a> {
         ShadowTablesMut {
             commited_tables,
+            commited_views,
             transaction_tables,
             sequences,
         }
@@ -1028,12 +1030,14 @@ mod tests {
     #[test]
     fn savepoint_outside_transaction_commits_on_release() {
         let mut commited_tables = Vec::new();
+        let mut commited_views: Vec<View> = Vec::new();
         let mut transaction_tables = None;
         let mut sequences = Vec::new();
 
         {
             let mut tables = shadow_tables_mut(
                 &mut commited_tables,
+                &mut commited_views,
                 &mut transaction_tables,
                 &mut sequences,
             );
@@ -1055,11 +1059,13 @@ mod tests {
     #[test]
     fn rollback_to_savepoint_keeps_target_active() {
         let mut commited_tables = Vec::new();
+        let mut commited_views: Vec<View> = Vec::new();
         let mut transaction_tables = None;
         let mut sequences = Vec::new();
 
         let mut tables = shadow_tables_mut(
             &mut commited_tables,
+            &mut commited_views,
             &mut transaction_tables,
             &mut sequences,
         );
@@ -1081,11 +1087,13 @@ mod tests {
     #[test]
     fn savepoint_inside_deferred_transaction_stays_open_on_release() {
         let mut commited_tables = Vec::new();
+        let mut commited_views: Vec<View> = Vec::new();
         let mut transaction_tables = Some(TransactionTables::Deferred);
         let mut sequences = Vec::new();
 
         let mut tables = shadow_tables_mut(
             &mut commited_tables,
+            &mut commited_views,
             &mut transaction_tables,
             &mut sequences,
         );

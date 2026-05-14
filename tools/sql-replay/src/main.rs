@@ -117,6 +117,14 @@ struct ReplayArgs {
     /// reflects partial progress.
     #[arg(long, value_name = "SECS")]
     max_secs: Option<u64>,
+    /// Replay against a copy of an existing Turso database file instead of
+    /// opening a fresh one at `/tmp/turso-sql-replay.db`. The given file
+    /// (plus `-wal` / `-shm` siblings, if present) is copied to the scratch
+    /// path so the original is never mutated. Use this to reproduce bugs
+    /// that only surface with pre-existing on-disk state — e.g. IVM
+    /// matview multiset state reconstructed on reopen.
+    #[arg(long, value_name = "PATH")]
+    existing_db: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -129,6 +137,10 @@ struct MinimizeArgs {
     /// Output file for minimized trace
     #[arg(short, long)]
     output: Option<String>,
+    /// Forward `--existing-db PATH` to each replay subprocess, so the minimizer
+    /// reproduces crashes that only surface against pre-existing on-disk state.
+    #[arg(long, value_name = "PATH")]
+    existing_db: Option<String>,
 }
 
 // ─── Directive (shared between extract, replay, minimize) ───────────────────
@@ -952,6 +964,19 @@ async fn cmd_replay(args: &ReplayArgs, replay_file: &str) -> anyhow::Result<()> 
         let _ = std::fs::remove_file(format!("{db_path}{ext}"));
     }
 
+    if let Some(src) = &args.existing_db {
+        println!("  Seeding scratch DB from existing: {src}");
+        std::fs::copy(src, db_path)
+            .with_context(|| format!("Failed to copy existing DB from {src}"))?;
+        for ext in ["-wal", "-shm"] {
+            let src_side = format!("{src}{ext}");
+            if std::path::Path::new(&src_side).exists() {
+                std::fs::copy(&src_side, format!("{db_path}{ext}"))
+                    .with_context(|| format!("Failed to copy {src_side}"))?;
+            }
+        }
+    }
+
     let db = turso::Builder::new_local(db_path)
         .experimental_materialized_views(true)
         .build()
@@ -1201,6 +1226,7 @@ fn crashes_with_subprocess(
     crash_pattern: &str,
     needs_per_stmt_check: bool,
 ) -> bool {
+    let existing_db = std::env::var("TURSO_REPLAY_EXISTING_DB").ok();
     let tmp_path = "/tmp/turso-minimize-candidate.sql";
     write_directives(tmp_path, directives).unwrap();
 
@@ -1226,6 +1252,9 @@ fn crashes_with_subprocess(
     }
     cmd.arg("--max-secs")
         .arg(MINIMIZE_CANDIDATE_MAX_SECS.to_string());
+    if let Some(db) = existing_db.as_deref() {
+        cmd.arg("--existing-db").arg(db);
+    }
 
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1314,13 +1343,18 @@ fn is_structural(d: &Directive) -> bool {
 fn detect_crash_pattern(directives: &[Directive]) -> String {
     let tmp_path = "/tmp/turso-minimize-detect.sql";
     write_directives(tmp_path, directives).unwrap();
+    let existing_db = std::env::var("TURSO_REPLAY_EXISTING_DB").ok();
 
     let exe = std::env::current_exe().unwrap();
-    let output = std::process::Command::new(exe)
-        .arg("replay")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("replay")
         .arg(tmp_path)
         .arg("--check-after-each")
-        .arg("--no-break-on-inconsistency")
+        .arg("--no-break-on-inconsistency");
+    if let Some(db) = existing_db.as_deref() {
+        cmd.arg("--existing-db").arg(db);
+    }
+    let output = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -1486,6 +1520,10 @@ fn write_directives(path: &str, directives: &[Directive]) -> anyhow::Result<()> 
 }
 
 fn cmd_minimize(args: &MinimizeArgs) -> anyhow::Result<()> {
+    if let Some(db) = &args.existing_db {
+        std::env::set_var("TURSO_REPLAY_EXISTING_DB", db);
+        println!("  Minimizer existing-db: {db}");
+    }
     let directives = parse_replay_file(&args.replay_file)?;
     let output_path = args
         .output

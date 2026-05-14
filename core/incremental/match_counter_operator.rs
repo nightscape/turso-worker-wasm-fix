@@ -28,7 +28,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::incremental::aggregate_operator::JOIN_TYPE_BIT;
 use crate::incremental::dbsp::{Delta, DeltaPair, Hash128, HashableRow};
@@ -59,6 +59,15 @@ pub enum MatchCounterEvalState {
         affected_keys: Vec<AffectedKey>,
         key_idx: usize,
         sub: Box<RKeyScan>,
+        /// Cached_hashes of every L row appearing in δL with non-zero net
+        /// weight (after `consolidate`). Phase B must NOT emit null-pad
+        /// transitions for L rows in this set — those rows have a joint
+        /// (L,R) transition that Phase C handles with the correct pre/post
+        /// formula. Without this filter, both phases emit a retraction for
+        /// the same null-pad row and the downstream aggregate multiset
+        /// goes negative. See bug:
+        /// `bugs/holon_json_group_array_multiset_negative_2026-05-15.md`.
+        delta_l_rows: HashSet<Hash128>,
     },
     /// Phase C: walk δL, emit null-pad insert/retract for each l based on
     /// pre/post existence and pre/post R-count.
@@ -367,7 +376,9 @@ fn deserialize_l_row(blob: &[u8]) -> Result<HashableRow> {
 /// Pull `EmitRTransitions` payload back out of `*outer` after a successful
 /// I/O. Caller must have just placed an `EmitRTransitions` value there
 /// before the read; otherwise this panics.
-fn take_emit_r_transitions(state: &mut EvalState) -> (DeltaPair, Delta, Vec<AffectedKey>, usize) {
+fn take_emit_r_transitions(
+    state: &mut EvalState,
+) -> (DeltaPair, Delta, Vec<AffectedKey>, usize, HashSet<Hash128>) {
     match std::mem::replace(state, EvalState::Uninitialized) {
         EvalState::MatchCounter(boxed) => match *boxed {
             MatchCounterEvalState::EmitRTransitions {
@@ -375,8 +386,9 @@ fn take_emit_r_transitions(state: &mut EvalState) -> (DeltaPair, Delta, Vec<Affe
                 output,
                 affected_keys,
                 key_idx,
+                delta_l_rows,
                 ..
-            } => (deltas, output, affected_keys, key_idx),
+            } => (deltas, output, affected_keys, key_idx, delta_l_rows),
             _ => unreachable!("take_emit_r_transitions: expected EmitRTransitions"),
         },
         _ => unreachable!("take_emit_r_transitions: expected MatchCounter"),
@@ -443,6 +455,16 @@ impl MatchCounterOperator {
                         .collect();
                     affected_keys.sort_by_key(|a| a.join_key.cached_hash().as_i64());
 
+                    // δL rows whose joint (L, R) transition is Phase C's
+                    // responsibility — Phase B must skip these to avoid
+                    // double-emitting null-pad retractions.
+                    let delta_l_rows: HashSet<Hash128> = deltas
+                        .left
+                        .changes
+                        .iter()
+                        .map(|(row, _)| row.cached_hash())
+                        .collect();
+
                     *state = EvalState::MatchCounter(Box::new(
                         MatchCounterEvalState::EmitRTransitions {
                             deltas,
@@ -450,6 +472,7 @@ impl MatchCounterOperator {
                             affected_keys,
                             key_idx: 0,
                             sub: Box::new(RKeyScan::Idle),
+                            delta_l_rows,
                         },
                     ));
                 }
@@ -492,6 +515,7 @@ impl MatchCounterOperator {
                 affected_keys,
                 key_idx,
                 sub,
+                delta_l_rows,
             } => {
                 // Done with all keys → transition to Phase C.
                 if key_idx >= affected_keys.len() {
@@ -523,6 +547,7 @@ impl MatchCounterOperator {
                                 affected_keys,
                                 key_idx,
                                 sub: Box::new(RKeyScan::ReadingRCount { sought: false }),
+                                delta_l_rows,
                             },
                         ));
                         Ok(IOResult::Done(None))
@@ -540,11 +565,12 @@ impl MatchCounterOperator {
                                 affected_keys,
                                 key_idx,
                                 sub: Box::new(RKeyScan::ReadingRCount { sought: true }),
+                                delta_l_rows,
                             },
                         ));
                         let c_pre =
                             return_if_io!(read_r_count(r_storage_id, join_key_hash, cursors));
-                        let (deltas, output, mut affected_keys, mut key_idx) =
+                        let (deltas, output, mut affected_keys, mut key_idx, delta_l_rows) =
                             take_emit_r_transitions(outer);
                         let c_post = c_pre + delta_count;
                         affected_keys[key_idx].c_pre = Some(c_pre);
@@ -568,6 +594,7 @@ impl MatchCounterOperator {
                                     affected_keys,
                                     key_idx,
                                     sub: Box::new(RKeyScan::Idle),
+                                    delta_l_rows,
                                 },
                             ));
                             return Ok(IOResult::Done(None));
@@ -583,6 +610,7 @@ impl MatchCounterOperator {
                                     emit_weight,
                                     last_l_hash: None,
                                 }),
+                                delta_l_rows,
                             },
                         ));
                         Ok(IOResult::Done(None))
@@ -603,6 +631,7 @@ impl MatchCounterOperator {
                                     emit_weight,
                                     last_l_hash,
                                 }),
+                                delta_l_rows,
                             },
                         ));
                         // Read next L row matching this join key.
@@ -612,7 +641,7 @@ impl MatchCounterOperator {
                             last_l_hash,
                             cursors
                         ));
-                        let (deltas, mut output, affected_keys, mut key_idx) =
+                        let (deltas, mut output, affected_keys, mut key_idx, delta_l_rows) =
                             take_emit_r_transitions(outer);
                         match scan {
                             None => {
@@ -625,13 +654,21 @@ impl MatchCounterOperator {
                                         affected_keys,
                                         key_idx,
                                         sub: Box::new(RKeyScan::Idle),
+                                        delta_l_rows,
                                     },
                                 ));
                             }
                             Some((l_hash, l_row, _l_weight)) => {
-                                // Emit the null-padded transition.
-                                let padded = self.null_pad(&l_row);
-                                output.changes.push((padded, emit_weight));
+                                // Skip L rows that appear in δL — their joint
+                                // (L, R) transition is Phase C's responsibility.
+                                // Without this, both phases emit a null-pad
+                                // retraction for the same row and the downstream
+                                // aggregate multiset goes negative. See bug:
+                                // `bugs/holon_json_group_array_multiset_negative_2026-05-15.md`.
+                                if !delta_l_rows.contains(&l_row.cached_hash()) {
+                                    let padded = self.null_pad(&l_row);
+                                    output.changes.push((padded, emit_weight));
+                                }
                                 *outer = EvalState::MatchCounter(Box::new(
                                     MatchCounterEvalState::EmitRTransitions {
                                         deltas,
@@ -642,6 +679,7 @@ impl MatchCounterOperator {
                                             emit_weight,
                                             last_l_hash: Some(l_hash),
                                         }),
+                                        delta_l_rows,
                                     },
                                 ));
                             }

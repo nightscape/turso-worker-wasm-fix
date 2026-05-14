@@ -1611,6 +1611,7 @@ fn random_main_table_insert<R: rand::Rng + ?Sized>(
             table: table.name.clone(),
             values,
             on_conflict: None,
+            conflict: None,
         })
     }
 }
