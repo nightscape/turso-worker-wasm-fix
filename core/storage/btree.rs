@@ -11942,7 +11942,10 @@ mod tests {
             // Insert 20 keys per batch with large payloads
             for i in 0..20u8 {
                 pager.begin_read_tx().unwrap();
-                pager.io.block(|| pager.begin_write_tx(WalAutoActions::all_enabled())).unwrap();
+                pager
+                    .io
+                    .block(|| pager.begin_write_tx(WalAutoActions::all_enabled()))
+                    .unwrap();
 
                 // Create a key: prefix + unique suffix + padding
                 let mut key = prefix.clone();

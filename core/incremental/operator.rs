@@ -5,10 +5,10 @@
 pub use crate::incremental::aggregate_operator::{
     AggregateEvalState, AggregateFunction, AggregateState,
 };
+pub use crate::incremental::antijoin_operator::{AntijoinEvalState, AntijoinOperator};
 pub use crate::incremental::filter_operator::{FilterOperator, FilterPredicate};
 pub use crate::incremental::input_operator::InputOperator;
 pub use crate::incremental::join_operator::{JoinEvalState, JoinOperator, JoinType};
-pub use crate::incremental::match_counter_operator::{MatchCounterEvalState, MatchCounterOperator};
 pub use crate::incremental::project_operator::{ProjectColumn, ProjectOperator};
 
 use crate::incremental::dbsp::{Delta, DeltaPair};
@@ -110,7 +110,7 @@ pub enum EvalState {
     Init { deltas: DeltaPair },
     Aggregate(Box<AggregateEvalState>),
     Join(Box<JoinEvalState>),
-    MatchCounter(Box<MatchCounterEvalState>),
+    Antijoin(Box<AntijoinEvalState>),
     Done,
 }
 

@@ -77,14 +77,14 @@ use std::fmt::{self, Display};
 /// Constants for storage-type encoding in storage IDs (2 bits).
 /// All four codes share the same `op_type` bits in `generate_storage_id`,
 /// so collisions between e.g. an aggregate's MINMAX store and a
-/// MatchCounterOperator's count store can only happen if both operators
+/// AntijoinOperator's count store can only happen if both operators
 /// share the same `operator_id` (which they don't — each operator gets
 /// its own id from the circuit's `next_id`). The tag is purely diagnostic
 /// — it lets `pragma_dbsp_state` traces self-explain the storage layout.
 pub const AGG_TYPE_REGULAR: u8 = 0b00; // COUNT/SUM/AVG
 pub const AGG_TYPE_MINMAX: u8 = 0b01; // MIN/MAX (BTree ordering gives both)
 pub const AGG_TYPE_DISTINCT: u8 = 0b10; // DISTINCT values tracking
-pub const JOIN_TYPE_BIT: u8 = 0b11; // MatchCounterOperator (LEFT JOIN antijoin counter)
+pub const JOIN_TYPE_BIT: u8 = 0b11; // AntijoinOperator (LEFT JOIN antijoin counter)
 
 /// Hash a Value to generate an element_id for DISTINCT storage
 /// Uses HashableRow with column_idx as rowid for consistent hashing
@@ -1907,8 +1907,8 @@ impl AggregateOperator {
             EvalState::Join(_) => {
                 panic!("Join state should not appear in aggregate operator");
             }
-            EvalState::MatchCounter(_) => {
-                panic!("MatchCounter state should not appear in aggregate operator");
+            EvalState::Antijoin(_) => {
+                panic!("Antijoin state should not appear in aggregate operator");
             }
         }
 
@@ -3261,7 +3261,7 @@ impl FetchDistinctState {
                 FetchDistinctState::Done => {
                     // For plain DISTINCT, construct AggregateState from the weights we fetched
                     if is_plain_distinct {
-                        for (_group_key_str, state) in existing_groups.iter_mut() {
+                        for state in existing_groups.values_mut() {
                             // For plain DISTINCT, sum all the weights to get total count
                             // Each weight represents how many times the distinct value appears
                             let total_weight: i64 = state.distinct_value_weights.values().sum();

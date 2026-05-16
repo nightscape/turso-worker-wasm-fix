@@ -100,7 +100,7 @@ fn random_pragma<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationC
             let table = conn_ctx.tables().choose(rng).unwrap();
             return Query::Pragma(Pragma::ForeignKeyList(table.name.clone()));
         }
-    
+
         const ALL_MODES: [VacuumMode; 2] = [
             VacuumMode::None,
             // VacuumMode::Incremental, not implemented yet

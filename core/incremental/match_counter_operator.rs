@@ -1,3 +1,4 @@
+
 //! MatchCounterOperator — produces null-padded rows for LEFT JOIN.
 //!
 //! DBSP semantics: `L ⟕ R = (L ⋈ R) ⊎ { (l, NULL_R) : count_R[l.k] == 0 }`.

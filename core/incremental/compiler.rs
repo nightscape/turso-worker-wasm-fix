@@ -10,9 +10,8 @@ use crate::incremental::dbsp::{Delta, DeltaPair};
 use crate::incremental::expr_compiler::CompiledExpression;
 use crate::incremental::literal_operator::LiteralOperator;
 use crate::incremental::operator::{
-    create_dbsp_state_index, DbspStateCursors, EvalState, FilterOperator, FilterPredicate,
-    IncrementalOperator, InputOperator, JoinOperator, JoinType, MatchCounterOperator,
-    ProjectOperator,
+    create_dbsp_state_index, AntijoinOperator, DbspStateCursors, EvalState, FilterOperator,
+    FilterPredicate, IncrementalOperator, InputOperator, JoinOperator, JoinType, ProjectOperator,
 };
 use crate::incremental::recursive_operator::{RecursiveOperator, RecursiveState};
 use crate::schema::Type;
@@ -239,24 +238,27 @@ impl WriteRowViewIndex {
                         SeekResult::Found => {
                             let existing_record = return_if_io!(cursor.record());
                             let r = existing_record.ok_or_else(|| {
-                                LimboError::InternalError(format!(
+                                LimboError::InternalError(
                                     "Found composite key in storage but could not read record"
-                                ))
+                                        .to_string(),
+                                )
                             })?;
                             let last = r.iter()?.last();
                             let existing_weight = match last {
                                 Some(val) => match val?.to_owned() {
                                     Value::Numeric(Numeric::Integer(w)) => w as isize,
                                     _ => {
-                                        return Err(LimboError::InternalError(format!(
+                                        return Err(LimboError::InternalError(
                                             "Invalid weight value in storage for index key"
-                                        )));
+                                                .to_string(),
+                                        ));
                                     }
                                 },
                                 None => {
-                                    return Err(LimboError::InternalError(format!(
+                                    return Err(LimboError::InternalError(
                                         "No weight value found in storage for index key"
-                                    )));
+                                            .to_string(),
+                                    ));
                                 }
                             };
 
@@ -595,9 +597,9 @@ pub enum DbspOperator {
     Literal { schema: SchemaRef },
     /// Merge operator for combining streams (used in recursive CTEs and UNION)
     Merge { schema: SchemaRef },
-    /// MatchCounter operator (LEFT JOIN's null-padded antijoin half).
+    /// Antijoin operator (LEFT JOIN's null-padded unmatched half).
     /// Wired in parallel with a JoinOperator(Inner) and UNION-ALL'd via Merge.
-    MatchCounter {
+    Antijoin {
         schema: SchemaRef,
         right_column_count: usize,
     },
@@ -722,10 +724,10 @@ pub struct DbspCircuit {
     /// Per-circuit-run memo of node outputs.
     ///
     /// In a diamond DAG (e.g. dual `LEFT OUTER JOIN`, where the first LJ's
-    /// merge feeds both the second LJ's inner-join and match-counter
+    /// merge feeds both the second LJ's inner-join and antijoin
     /// sub-operators), `execute_node` would otherwise visit the shared
     /// upstream subtree once per consumer. For stateful operators
-    /// (`JoinOperator`, `MatchCounterOperator`, `AggregateOperator`)
+    /// (`JoinOperator`, `AntijoinOperator`, `AggregateOperator`)
     /// `commit` mutates btree state, so the second visit observes the
     /// first visit's writes and returns a *different* delta — leaving
     /// downstream consumers with inconsistent left/right inputs.
@@ -1611,9 +1613,9 @@ impl DbspCircuit {
                             input_data.insert(delay_key, delay_delta);
 
                             // Move to recursive step
-                            *sub_state = Box::new(ExecuteState::Init {
+                            **sub_state = ExecuteState::Init {
                                 input_data: input_data.clone(),
-                            });
+                            };
                         }
                         RecursiveState::BaseComplete => {
                             let node = self.nodes.get_mut(&nid).ok_or_else(|| {
@@ -1627,9 +1629,9 @@ impl DbspCircuit {
                                     LimboError::ParseError("Expected RecursiveOperator".to_string())
                                 })?;
                             recursive_op.start_iteration();
-                            *sub_state = Box::new(ExecuteState::Init {
+                            **sub_state = ExecuteState::Init {
                                 input_data: input_data.clone(),
-                            });
+                            };
                         }
                         RecursiveState::Iterating { iteration } => {
                             if temp_cursors.is_none() {
@@ -1689,9 +1691,9 @@ impl DbspCircuit {
                             }
 
                             // Move to next iteration
-                            *sub_state = Box::new(ExecuteState::Init {
+                            **sub_state = ExecuteState::Init {
                                 input_data: input_data.clone(),
-                            });
+                            };
                         }
                         RecursiveState::Done => {
                             let node = self.nodes.get_mut(&nid).ok_or_else(|| {
@@ -1768,13 +1770,13 @@ impl DbspCircuit {
                         schema.columns.len()
                     )?;
                 }
-                DbspOperator::MatchCounter {
+                DbspOperator::Antijoin {
                     schema,
                     right_column_count,
                 } => {
                     writeln!(
                         f,
-                        "{indent}MatchCounter[{node_id}]: LEFT JOIN antijoin half (R cols: {}, schema: {})",
+                        "{indent}Antijoin[{node_id}]: LEFT JOIN antijoin half (R cols: {}, schema: {})",
                         right_column_count,
                         schema.columns.len()
                     )?;
@@ -2703,7 +2705,7 @@ impl DbspCompiler {
                                     // would *also* drop the null-padded rows
                                     // (they have non-NULL L columns and would
                                     // also fail the predicate). Correct
-                                    // handling requires teaching MatchCounter
+                                    // handling requires teaching Antijoin
                                     // to treat LeftOnly-failing L rows as
                                     // forced-unmatched. That's not in scope
                                     // for this PR — reject to keep semantics
@@ -2793,7 +2795,7 @@ impl DbspCompiler {
                 // For LEFT JOIN, build a 3-operator subgraph:
                 //   InnerJoinOperator (matched rows) ─┐
                 //                                     ├─► MergeOperator (UNION ALL)
-                //   MatchCounterOperator (null-pad) ──┘
+                //   AntijoinOperator (null-pad) ─────┘
                 // Both children consume [left_id, right_id]. The MergeOperator's
                 // output replaces the single Join node that an INNER JOIN would
                 // produce.
@@ -2807,8 +2809,8 @@ impl DbspCompiler {
                                 JoinType::Inner,
                                 left_key_indices.clone(),
                                 right_key_indices.clone(),
-                                left_columns.clone(),
-                                right_columns.clone(),
+                                left_columns,
+                                right_columns,
                             )?);
                         let inner_id = self.circuit.add_node(
                             DbspOperator::Join {
@@ -2820,22 +2822,22 @@ impl DbspCompiler {
                             inner_executable,
                         );
 
-                        // 2. Match-counter operator (null-padded antijoin half).
-                        let mc_op_id = self.circuit.next_id;
-                        let mc_executable: Box<dyn IncrementalOperator> =
-                            Box::new(MatchCounterOperator::new(
-                                mc_op_id,
+                        // 2. Antijoin operator (null-padded unmatched half).
+                        let aj_op_id = self.circuit.next_id;
+                        let aj_executable: Box<dyn IncrementalOperator> =
+                            Box::new(AntijoinOperator::new(
+                                aj_op_id,
                                 left_key_indices.clone(),
                                 right_key_indices.clone(),
                                 right_column_count,
                             ));
                         let mc_id = self.circuit.add_node(
-                            DbspOperator::MatchCounter {
+                            DbspOperator::Antijoin {
                                 schema: join.schema.clone(),
                                 right_column_count,
                             },
                             vec![left_id, right_id],
-                            mc_executable,
+                            aj_executable,
                         );
 
                         // 3. UNION ALL the two outputs.
@@ -2846,7 +2848,7 @@ impl DbspCompiler {
                                 merge_op_id,
                                 UnionMode::All {
                                     left_table: format!("_inner_join_{inner_id}"),
-                                    right_table: format!("_match_counter_{mc_id}"),
+                                    right_table: format!("_antijoin_{mc_id}"),
                                 },
                             ));
                         self.circuit.add_node(
@@ -8052,11 +8054,10 @@ mod tests {
         let result = test_execute(&mut circuit, update_inputs, pager).unwrap();
 
         let has_retraction = result.changes.iter().any(|(row, w)| {
-            *w == -1
-                && row.values.get(1).and_then(|v| v.to_text()).as_deref() == Some("old content")
+            *w == -1 && row.values.get(1).and_then(|v| v.to_text()) == Some("old content")
         });
         let has_insertion = result.changes.iter().any(|(row, w)| {
-            *w == 1 && row.values.get(1).and_then(|v| v.to_text()).as_deref() == Some("new content")
+            *w == 1 && row.values.get(1).and_then(|v| v.to_text()) == Some("new content")
         });
 
         assert!(

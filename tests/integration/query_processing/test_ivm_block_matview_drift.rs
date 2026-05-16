@@ -58,7 +58,11 @@ async fn setup_and_query(matview_before_data: bool) -> anyhow::Result<String> {
         .await?;
     let conn = db.connect()?;
 
-    for stmt in SCHEMA_DDL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    for stmt in SCHEMA_DDL
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         conn.execute(stmt, ()).await?;
     }
 

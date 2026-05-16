@@ -13,12 +13,10 @@ use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, pick, pick_index},
     model::{
         query::{
-            Create, CreateIndex, CreateMaterializedView, CreateView, Delete, DropIndex,
-            DropMaterializedView, DropTable, DropView, Insert, Select,
+            Create, Delete, DropTable, Insert, Select,
             alter_table::{AlterTable, AlterTableType},
             predicate::Predicate,
             select::{CompoundOperator, CompoundSelect, ResultColumn, SelectBody, SelectInner},
-            transaction::{Begin, Commit, Rollback},
             update::{SetValue, Update},
         },
         table::{Column, ColumnType, SimValue, Table},
@@ -48,7 +46,7 @@ type PropertyQueryGenFunc<'a, R, G> =
     fn(&mut R, &G, &QueryDistribution, &Property) -> Option<Query>;
 
 impl Property {
-    pub(super) fn get_extensional_query_gen_function<R, G>(&self) -> PropertyQueryGenFunc<R, G>
+    pub(super) fn get_extensional_query_gen_function<R, G>(&self) -> PropertyQueryGenFunc<'_, R, G>
     where
         R: rand::Rng + ?Sized,
         G: GenerationContext,
@@ -1351,8 +1349,8 @@ impl Property {
                                 {
                                     if matview_row != fresh_row {
                                         print_diff(
-                                            &[matview_row.clone()],
-                                            &[fresh_row.clone()],
+                                            std::slice::from_ref(matview_row),
+                                            std::slice::from_ref(fresh_row),
                                             "matview",
                                             "fresh",
                                         );
@@ -1369,7 +1367,7 @@ impl Property {
                             ))),
                         }
                     },
-                    vec![matview_name_clone.clone()],
+                    vec![matview_name_clone],
                 ));
                 interactions.push(InteractionBuilder::with_interaction(assertion));
 
@@ -1861,7 +1859,7 @@ fn property_insert_values_select<R: rand::Rng + ?Sized>(
     rng: &mut R,
     _query_distr: &QueryDistribution,
     ctx: &impl GenerationContext,
-    mvcc: bool,
+    _mvcc: bool,
 ) -> Property {
     assert!(!ctx.tables().is_empty());
 

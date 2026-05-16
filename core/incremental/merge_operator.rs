@@ -156,7 +156,7 @@ impl IncrementalOperator for MergeOperator {
             }
             EvalState::Aggregate(_)
             | EvalState::Join(_)
-            | EvalState::MatchCounter(_)
+            | EvalState::Antijoin(_)
             | EvalState::Uninitialized => {
                 // Merge operator only handles Init state
                 unreachable!("MergeOperator only handles Init state")

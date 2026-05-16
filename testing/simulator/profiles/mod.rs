@@ -344,8 +344,8 @@ impl Profile {
             ProfileType::MatviewCdc => Self::matview_cdc(),
             ProfileType::MatviewPressure => Self::matview_pressure(),
             ProfileType::Custom(path) => {
-        Self::parse(path).with_context(|| "failed to parse JSON profile")?
-        }
+                Self::parse(path).with_context(|| "failed to parse JSON profile")?
+            }
         };
         Ok(profile)
     }

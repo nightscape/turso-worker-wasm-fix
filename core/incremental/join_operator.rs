@@ -25,7 +25,7 @@ pub enum JoinType {
 
 // Helper function to read the next row from the BTree for joins.
 //
-// Public so sibling operators (e.g. MatchCounterOperator for LEFT JOIN
+// Public so sibling operators (e.g. AntijoinOperator for LEFT JOIN
 // support) can iterate the same persisted state without duplicating the
 // I/O state machine. The TryAdvance handling below is load-bearing —
 // see MEMORY.md "IVM JoinOperator TryAdvance Seek Bug".
@@ -400,10 +400,10 @@ impl JoinOperator {
         //
         // Note: LEFT JOIN is no longer rejected here. The compiler dispatches
         // LEFT JOIN to a 3-operator subgraph (this operator with JoinType::Inner
-        // for matched rows + MatchCounterOperator for null-padded unmatched +
+        // for matched rows + AntijoinOperator for null-padded unmatched +
         // MergeOperator UNION ALL'ing them). RIGHT/FULL/CROSS remain rejected
         // until they get their own implementations (RIGHT can be expressed as
-        // input-swapped LEFT; FULL needs a second match counter on the L side;
+        // input-swapped LEFT; FULL needs a second antijoin on the L side;
         // CROSS is no-condition inner join).
         match join_type {
             JoinType::Right => {
@@ -429,7 +429,7 @@ impl JoinOperator {
                 // subgraph). Panic rather than silently producing inner-only output.
                 return Err(crate::LimboError::InternalError(
                     "JoinOperator::new called with JoinType::Left — caller must use \
-                     the 3-operator LEFT JOIN subgraph (Inner + MatchCounter + Merge)"
+                     the 3-operator LEFT JOIN subgraph (Inner + Antijoin + Merge)"
                         .to_string(),
                 ));
             }
@@ -589,8 +589,8 @@ impl JoinOperator {
                 EvalState::Aggregate(_) => {
                     panic!("Aggregate state should not appear in join operator");
                 }
-                EvalState::MatchCounter(_) => {
-                    panic!("MatchCounter state should not appear in join operator");
+                EvalState::Antijoin(_) => {
+                    panic!("Antijoin state should not appear in join operator");
                 }
             }
         }
