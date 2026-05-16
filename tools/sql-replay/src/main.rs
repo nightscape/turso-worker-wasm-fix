@@ -11,8 +11,8 @@
 //!   `run`       Extract from log then replay in one shot
 
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use anyhow::Context;
 use chrono::NaiveDateTime;
@@ -267,7 +267,7 @@ fn inline_positional_params(sql: &str, params_str: &str) -> String {
                 "NULL".to_string()
             };
             values.push((value, abs_start));
-            pos = pos + full_match.end();
+            pos += full_match.end();
         } else {
             break;
         }
@@ -1026,7 +1026,7 @@ async fn cmd_replay(args: &ReplayArgs, replay_file: &str) -> anyhow::Result<()> 
                 let cdc_count_clone = cdc_count.clone();
                 conn.set_change_callback(move |event: &RelationChangeEvent| {
                     let prev = cdc_count_clone.fetch_add(1, Ordering::SeqCst);
-                    if (prev + 1) % 100 == 0 {
+                    if (prev + 1).is_multiple_of(100) {
                         println!(
                             "  [CDC] event #{}: {} changes to {}",
                             prev + 1,

@@ -211,12 +211,12 @@ impl CliDatabaseInstance {
         const PREFIXES: &[&str] = &["CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "];
 
         for prefix in PREFIXES {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                if let Some(paren_idx) = rest.find('(') {
-                    let name_part = &rest[..paren_idx];
-                    if !name_part.ends_with(' ') {
-                        return format!("{prefix}{name_part} {}", &rest[paren_idx..]);
-                    }
+            if let Some(rest) = line.strip_prefix(prefix)
+                && let Some(paren_idx) = rest.find('(')
+            {
+                let name_part = &rest[..paren_idx];
+                if !name_part.ends_with(' ') {
+                    return format!("{prefix}{name_part} {}", &rest[paren_idx..]);
                 }
             }
         }
@@ -356,12 +356,13 @@ impl CliDatabaseInstance {
             let mut rows = parse_list_output(&stdout);
 
             // Filter out MVCC pragma output if present
-            if self.mvcc && !rows.is_empty() {
-                if let Some(first_row) = rows.first() {
-                    if first_row.len() == 1 && first_row[0] == "mvcc" {
-                        rows.remove(0);
-                    }
-                }
+            if self.mvcc
+                && !rows.is_empty()
+                && let Some(first_row) = rows.first()
+                && first_row.len() == 1
+                && first_row[0] == "mvcc"
+            {
+                rows.remove(0);
             }
 
             Ok(QueryResult::success(rows))
