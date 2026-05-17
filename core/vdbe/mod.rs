@@ -2019,7 +2019,7 @@ impl Program {
                                         let record = crate::types::ImmutableRecord::from_values(
                                             row.values.iter(),
                                             row.values.len(),
-                                        );
+                                        )?;
                                         let bin_record = record.get_payload().to_vec();
 
                                         let change_type = match weight {

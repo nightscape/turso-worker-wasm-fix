@@ -272,7 +272,7 @@ impl WriteRowViewIndex {
                                 let last_idx = vals.len() - 1;
                                 vals[last_idx] = Value::from_i64(final_weight as i64);
                                 let new_full_record =
-                                    ImmutableRecord::from_values(&vals, vals.len());
+                                    ImmutableRecord::from_values(&vals, vals.len())?;
                                 *self = WriteRowViewIndex::Inserting {
                                     sought: false,
                                     final_weight,
@@ -1258,7 +1258,7 @@ impl DbspCircuit {
                                 nc,
                                 &view_order_by.columns,
                                 weight,
-                            );
+                            )?;
                             return_and_restore_if_io!(
                                 &mut self.commit_state,
                                 state,
@@ -1333,7 +1333,7 @@ impl DbspCircuit {
             Option<turso_parser::ast::NullsOrder>,
         )],
         weight: isize,
-    ) -> (ImmutableRecord, ImmutableRecord) {
+    ) -> Result<(ImmutableRecord, ImmutableRecord)> {
         let num_sort_cols = order_by_columns.len();
         let num_data_cols = num_output_columns - 1; // minus the weight column
         let mut seek_vals = Vec::with_capacity(num_sort_cols + 1);
@@ -1362,9 +1362,9 @@ impl DbspCircuit {
         // Add weight
         full_vals.push(Value::from_i64(weight as i64));
 
-        let seek_record = ImmutableRecord::from_values(&seek_vals, seek_vals.len());
-        let full_record = ImmutableRecord::from_values(&full_vals, full_vals.len());
-        (seek_record, full_record)
+        let seek_record = ImmutableRecord::from_values(&seek_vals, seek_vals.len())?;
+        let full_record = ImmutableRecord::from_values(&full_vals, full_vals.len())?;
+        Ok((seek_record, full_record))
     }
 
     /// Execute a specific node in the circuit

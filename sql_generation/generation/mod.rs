@@ -223,6 +223,7 @@ pub mod tests {
             let mut ctx = Self {
                 opts: Default::default(),
                 tables: Default::default(),
+                views: Default::default(),
             };
             ctx.opts.table.generated_columns.enable = false;
             ctx

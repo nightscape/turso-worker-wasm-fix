@@ -116,17 +116,58 @@ impl WriteRow {
         loop {
             match self {
                 WriteRow::GetRecord => {
-                    // First, seek in the index to find if the row exists
+                    // First, seek in the index to find if the row exists.
+                    //
+                    // Use `eq_only: false` so that when the target key falls on
+                    // a leaf-page boundary, the btree returns `TryAdvance` and
+                    // we can step to the next page to inspect the actual entry.
+                    // With `eq_only: true` the btree collapses TryAdvance into
+                    // NotFound, which silently turns retractions into no-ops and
+                    // leaves stale entries behind. Mirrors the handling in
+                    // `read_next_join_row` (see core/incremental/join_operator.rs).
                     let index_values = index_key.clone();
                     let index_record =
                         ImmutableRecord::from_values(&index_values, index_values.len())?;
 
                     let res = return_if_io!(cursors.index_cursor.seek(
                         SeekKey::IndexKey(&index_record),
-                        SeekOp::GE { eq_only: true }
+                        SeekOp::GE { eq_only: false }
                     ));
+                    // `eq_only: false` lets the btree return `TryAdvance` when
+                    // the target key sits on a leaf-page boundary (`eq_only:
+                    // true` collapses that case to `NotFound`, silently turning
+                    // retractions into no-ops and leaving stale entries
+                    // behind). Mirrors `read_next_join_row`.
+                    //
+                    // With `eq_only: false` the seek may also position at a
+                    // key strictly greater than the target. In every branch
+                    // we verify the cursor's (storage_id, key_hash,
+                    // element_hash) prefix matches before treating the entry
+                    // as a hit; otherwise this is treated as `NotFound`.
+                    let positioned = match res {
+                        SeekResult::Found => true,
+                        SeekResult::NotFound => false,
+                        SeekResult::TryAdvance => {
+                            return_if_io!(cursors.index_cursor.next());
+                            cursors.index_cursor.has_record()
+                        }
+                    };
+                    let found = if !positioned {
+                        false
+                    } else {
+                        let rec = return_if_io!(cursors.index_cursor.record());
+                        match rec {
+                            Some(r) => {
+                                let (v0, v1, v2) = r.get_three_values(0, 1, 2)?;
+                                v0.to_owned() == index_key[0]
+                                    && v1.to_owned() == index_key[1]
+                                    && v2.to_owned() == index_key[2]
+                            }
+                            None => false,
+                        }
+                    };
 
-                    if !matches!(res, SeekResult::Found) {
+                    if !found {
                         // Row doesn't exist
                         if weight <= 0 {
                             // Can't delete/subtract from a non-existent row - this is a no-op.
@@ -216,14 +257,41 @@ impl WriteRow {
                 }
                 WriteRow::DeleteIndex { sought } => {
                     if !*sought {
+                        // See `GetRecord` for why this uses `eq_only: false`
+                        // plus an explicit prefix check: with `eq_only: true`
+                        // the btree returns `NotFound` at a leaf-page boundary,
+                        // leaving the index entry behind while the table row
+                        // has already been deleted by the prior state.
                         let index_values = index_key.clone();
                         let index_record =
                             ImmutableRecord::from_values(&index_values, index_values.len())?;
                         let res = return_if_io!(cursors.index_cursor.seek(
                             SeekKey::IndexKey(&index_record),
-                            SeekOp::GE { eq_only: true }
+                            SeekOp::GE { eq_only: false }
                         ));
-                        if !matches!(res, SeekResult::Found) {
+                        let positioned = match res {
+                            SeekResult::Found => true,
+                            SeekResult::NotFound => false,
+                            SeekResult::TryAdvance => {
+                                return_if_io!(cursors.index_cursor.next());
+                                cursors.index_cursor.has_record()
+                            }
+                        };
+                        let found = if !positioned {
+                            false
+                        } else {
+                            let rec = return_if_io!(cursors.index_cursor.record());
+                            match rec {
+                                Some(r) => {
+                                    let (v0, v1, v2) = r.get_three_values(0, 1, 2)?;
+                                    v0.to_owned() == index_key[0]
+                                        && v1.to_owned() == index_key[1]
+                                        && v2.to_owned() == index_key[2]
+                                }
+                                None => false,
+                            }
+                        };
+                        if !found {
                             *self = WriteRow::Done;
                         } else {
                             *self = WriteRow::DeleteIndex { sought: true };
@@ -383,7 +451,7 @@ mod tests {
 
             // Build the index key: first 3 columns (operator_id, zset_id, element_id)
             let index_key: Vec<Value> = values[..3].to_vec();
-            let index_record = ImmutableRecord::from_values(&index_key, index_key.len());
+            let index_record = ImmutableRecord::from_values(&index_key, index_key.len()).unwrap();
 
             let seek_result = pager
                 .io
@@ -445,7 +513,7 @@ mod tests {
         let (pager, table_root_page_id, index_root_page_id) = create_test_pager();
         let index_def = create_dbsp_state_index(index_root_page_id);
         let table_cursor = BTreeCursor::new_table(pager.clone(), table_root_page_id, 5);
-        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root_page_id, &index_def, 4);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root_page_id, &index_def, 4).unwrap();
         let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
 
         let index_key = vec![Value::from_i64(1), Value::from_i64(100), Value::from_i64(0)];
@@ -466,7 +534,7 @@ mod tests {
 
         // Verify the btree is still empty - no row with negative weight was inserted.
         // We check via the index cursor: seek for the key and verify it's not found.
-        let index_record = ImmutableRecord::from_values(&index_key, index_key.len());
+        let index_record = ImmutableRecord::from_values(&index_key, index_key.len()).unwrap();
         let res = pager.io.block(|| {
             cursors.index_cursor.seek(
                 SeekKey::IndexKey(&index_record),
@@ -487,7 +555,7 @@ mod tests {
         let (pager, table_root_page_id, index_root_page_id) = create_test_pager();
         let index_def = create_dbsp_state_index(index_root_page_id);
         let table_cursor = BTreeCursor::new_table(pager.clone(), table_root_page_id, 5);
-        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root_page_id, &index_def, 4);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root_page_id, &index_def, 4).unwrap();
         let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
 
         let index_key = vec![Value::from_i64(1), Value::from_i64(200), Value::from_i64(0)];
@@ -498,7 +566,7 @@ mod tests {
             Value::Null,
         ];
 
-        let index_record = ImmutableRecord::from_values(&index_key, index_key.len());
+        let index_record = ImmutableRecord::from_values(&index_key, index_key.len()).unwrap();
 
         // Insert with positive weight
         let mut write_row = WriteRow::new();
@@ -555,7 +623,7 @@ mod tests {
         let (pager, table_root, index_root) = create_test_pager();
         let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
         let index_def = create_dbsp_state_index(index_root);
-        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4).unwrap();
         let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
 
         let op_id = 1i64;
@@ -603,7 +671,7 @@ mod tests {
             Value::from_i64(1), // weight=1
         ];
         let immutable_record =
-            ImmutableRecord::from_values(&complete_record, complete_record.len());
+            ImmutableRecord::from_values(&complete_record, complete_record.len()).unwrap();
         let btree_key = BTreeKey::new_table_rowid(rowid, Some(&immutable_record));
         pager
             .io
@@ -617,7 +685,7 @@ mod tests {
             Value::from_i64(zset_id),
             Value::from_i64(1i64),
         ];
-        let wrong_record = ImmutableRecord::from_values(&wrong_key, wrong_key.len());
+        let wrong_record = ImmutableRecord::from_values(&wrong_key, wrong_key.len()).unwrap();
         pager
             .io
             .block(|| {
@@ -657,7 +725,7 @@ mod tests {
             Value::from_i64(zset_id),
             Value::from_i64(new_elem_id),
         ];
-        let search_record = ImmutableRecord::from_values(&search_key, search_key.len());
+        let search_record = ImmutableRecord::from_values(&search_key, search_key.len()).unwrap();
         let seek_result = pager
             .io
             .block(|| {
@@ -695,7 +763,7 @@ mod tests {
         let (pager, table_root, index_root) = create_test_pager();
         let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
         let index_def = create_dbsp_state_index(index_root);
-        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4).unwrap();
         let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
 
         let op_id = 1i64;
@@ -736,7 +804,7 @@ mod tests {
         let (pager, table_root, index_root) = create_test_pager();
         let table_cursor = BTreeCursor::new_table(pager.clone(), table_root, 5);
         let index_def = create_dbsp_state_index(index_root);
-        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4);
+        let index_cursor = BTreeCursor::new_index(pager.clone(), index_root, &index_def, 4).unwrap();
         let mut cursors = DbspStateCursors::new(table_cursor, index_cursor);
 
         let op_id = 1i64;

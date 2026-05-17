@@ -11959,10 +11959,11 @@ mod tests {
                     index_root,
                     &index_def,
                     index_def.columns.len(),
-                );
+                )
+                .unwrap();
 
                 let regs = vec![Register::Value(Value::Blob(key.clone()))];
-                let record = ImmutableRecord::from_registers(&regs, regs.len());
+                let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
 
                 run_until_done(
                     || cursor.seek(SeekKey::IndexKey(&record), SeekOp::GE { eq_only: true }),
@@ -11994,7 +11995,8 @@ mod tests {
             index_root,
             &index_def,
             index_def.columns.len(),
-        );
+        )
+        .unwrap();
         cursor.move_to_root().unwrap();
         let mut count = 0;
         loop {
@@ -12076,7 +12078,7 @@ mod tests {
         // Insert several small cells to fill the page partially
         for i in 0..10 {
             let regs = &[Register::Value(Value::from_i64(i))];
-            let record = ImmutableRecord::from_registers(regs, regs.len());
+            let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
             let mut payload = Vec::new();
             let mut fill_state = FillCellPayloadState::Start;
             run_until_done(

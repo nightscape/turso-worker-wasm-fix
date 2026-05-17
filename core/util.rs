@@ -251,7 +251,7 @@ pub fn parse_schema_rows(
         .take()
         .expect("ParseSchemaRowsState not initialized");
     let has_mv_store = inner.rows.mv_store().is_some();
-    let known_matview_names: std::collections::HashSet<String> = inner
+    let known_matview_names: HashSet<String> = inner
         .materialized_view_info
         .keys()
         .map(|n| normalize_ident(n))
@@ -273,11 +273,6 @@ pub fn parse_schema_rows(
         inner.dbsp_state_roots,
         inner.dbsp_state_index_roots,
     )?;
-
-    // Process deferred foreign tables (servers are now loaded)
-    for (name, sql) in inner.deferred_foreign_tables {
-        schema.populate_foreign_table(&name, &sql, syms)?;
-    }
 
     Ok(IOResult::Done(()))
 }

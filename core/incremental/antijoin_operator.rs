@@ -278,7 +278,7 @@ fn read_r_count(
         join_key_hash.to_value(),
         sentinel.to_value(),
     ];
-    let index_record = ImmutableRecord::from_values(&index_key_values, index_key_values.len());
+    let index_record = ImmutableRecord::from_values(&index_key_values, index_key_values.len())?;
     let res = return_if_io!(cursors.index_cursor.seek(
         SeekKey::IndexKey(&index_record),
         SeekOp::GE { eq_only: true }
@@ -306,12 +306,12 @@ fn read_r_count(
     Ok(IOResult::Done(weight))
 }
 
-fn serialize_l_row(row: &HashableRow) -> Vec<u8> {
+fn serialize_l_row(row: &HashableRow) -> Result<Vec<u8>> {
     let mut all_values = Vec::with_capacity(row.values.len() + 1);
     all_values.push(Value::from_i64(row.rowid));
     all_values.extend_from_slice(&row.values);
-    let record = ImmutableRecord::from_values(&all_values, all_values.len());
-    record.as_blob().clone()
+    let record = ImmutableRecord::from_values(&all_values, all_values.len())?;
+    Ok(record.as_blob().clone())
 }
 
 #[allow(dead_code)]
@@ -761,7 +761,7 @@ impl IncrementalOperator for AntijoinOperator {
                         l_key_hash.to_value(),
                         l_row_hash.to_value(),
                     ];
-                    let row_blob = serialize_l_row(l_row);
+                    let row_blob = serialize_l_row(l_row)?;
                     let record_values = vec![
                         Value::from_i64(storage_id),
                         l_key_hash.to_value(),
