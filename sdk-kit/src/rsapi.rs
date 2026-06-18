@@ -946,9 +946,23 @@ impl TursoConnection {
     }
 
     pub fn load_extension(&self, path: &str) -> Result<(), TursoError> {
-        turso_core::resolve_ext_path(path)
-            .and_then(|path| self.connection.load_extension(path))
-            .map_err(TursoError::from)
+        // `Connection::load_extension` (and the underlying dynamic-loading
+        // machinery) is `cfg(not(target_family = "wasm"))` in turso_core —
+        // wasm has no dlopen. Mirror that gate here so sdk-kit compiles on
+        // wasm32 and fails loudly at runtime instead of failing to build.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            turso_core::resolve_ext_path(path)
+                .and_then(|path| self.connection.load_extension(path))
+                .map_err(TursoError::from)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = path;
+            Err(TursoError::Misuse(
+                "load_extension is not supported on wasm targets".to_string(),
+            ))
+        }
     }
 
     /// Register a foreign data wrapper as a virtual table in this connection's schema.
