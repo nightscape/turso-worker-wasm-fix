@@ -283,7 +283,51 @@ fn read_r_count(
         SeekKey::IndexKey(&index_record),
         SeekOp::GE { eq_only: true }
     ));
-    if !matches!(res, SeekResult::Found) {
+    // Even with `eq_only: true` the btree can answer `TryAdvance` when the
+    // matching entry sits just past the current leaf-page boundary (the
+    // cursor is parked at the boundary, not on the record). Treating that as
+    // "absent" reads R_COUNT as 0 for a key that is actually present, which
+    // makes the antijoin L-term emit a spurious null-padded row for an
+    // already-matched left row (the duplicate-row bug: a stale `tags=[]`
+    // ghost beside the matched `tags=[Page]` row). We must advance and then
+    // re-check the key, mirroring `read_next_join_row` / the AggregateOperator
+    // TryAdvance fix.
+    let positioned = match res {
+        SeekResult::Found => true,
+        SeekResult::NotFound => false,
+        SeekResult::TryAdvance => {
+            return_if_io!(cursors.index_cursor.next());
+            cursors.index_cursor.has_record()
+        }
+    };
+    if !positioned {
+        return Ok(IOResult::Done(0));
+    }
+    // Verify the entry the cursor now points at is really our key. After a
+    // `TryAdvance` + `next()` the cursor may have stepped onto a different
+    // `(storage_id, join_key_hash)`; the `Found` path is already exact but
+    // re-checking is cheap and keeps the two paths uniform.
+    let index_rec = return_if_io!(cursors.index_cursor.record());
+    let key_matches = match index_rec {
+        Some(rec) => match rec.get_three_values(0, 1, 2) {
+            Ok((v0, v1, _v2)) => {
+                let sid_ok = matches!(
+                    v0.to_owned(),
+                    Value::Numeric(Numeric::Integer(id)) if id == storage_id
+                );
+                let hash_ok = match v1.to_owned() {
+                    Value::Blob(ref b) => {
+                        Hash128::from_blob(b).map(|h| h == join_key_hash).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                sid_ok && hash_ok
+            }
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if !key_matches {
         return Ok(IOResult::Done(0));
     }
     let rowid = match return_if_io!(cursors.index_cursor.rowid()) {

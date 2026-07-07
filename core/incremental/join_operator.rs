@@ -649,6 +649,19 @@ impl IncrementalOperator for JoinOperator {
         deltas: DeltaPair,
         cursors: &mut DbspStateCursors,
     ) -> Result<IOResult<Delta>> {
+        // Consolidate before applying to persistent state. An upstream
+        // operator (e.g. a LEFT JOIN's merge feeding this join in a chained
+        // LEFT JOIN) can emit an unconsolidated delta containing both -1 and
+        // +1 for the SAME row (e.g. base-row update + junction insert in one
+        // transaction: L_state x dR yields +(old,x) while dL x dR yields
+        // -(old,x)). WriteRow treats a retraction of a non-existent row as a
+        // no-op, so applying [-r, +r] row-by-row nets a spurious +1 ghost in
+        // the join state, which later surfaces as a duplicate aggregated row.
+        // Antijoin/MatchCounter/Aggregate already consolidate in commit; the
+        // join operator must too. See test_ivm_left_join_aggregate_duplicate.
+        let mut deltas = deltas;
+        deltas.left.consolidate();
+        deltas.right.consolidate();
         tracing::debug!(
             "[JoinOperator::commit] Starting commit, left_changes={}, right_changes={}",
             deltas.left.changes.len(),
