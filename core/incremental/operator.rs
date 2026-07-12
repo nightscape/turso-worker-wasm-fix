@@ -55,7 +55,7 @@ pub fn create_dbsp_state_index(root_page: i64) -> Index {
         name: "dbsp_state_pk".to_string(),
         table_name: "dbsp_state".to_string(),
         root_page,
-        columns: vec![
+        columns: crate::alloc::vec![
             IndexColumn {
                 name: "operator_id".to_string(),
                 order: turso_parser::ast::SortOrder::Asc,
@@ -347,7 +347,7 @@ mod tests {
             .unwrap()
             .to_owned();
 
-            let values: Vec<Value> = record.get_values_owned().unwrap();
+            let values = record.get_values_owned().unwrap();
 
             // Parse the 5-column structure: operator_id, zset_id, element_id, value, weight
             if let Some(Value::Numeric(Numeric::Integer(op_id))) = values.first() {
@@ -1525,8 +1525,8 @@ mod tests {
         assert_eq!(state.changes.len(), 1);
         assert_eq!(state.changes[0].0.rowid, 3);
         assert_eq!(
-            state.changes[0].0.values,
-            vec![Value::from_i64(3), Value::from_i64(3)]
+            &state.changes[0].0.values[..],
+            &[Value::from_i64(3), Value::from_i64(3)]
         );
 
         // Simulate an UPDATE that changes rowid from 3 to 1
@@ -3877,7 +3877,7 @@ mod tests {
         let result1 = merge_op
             .commit(DeltaPair::new(left_delta1, right_delta1), &mut cursors)
             .unwrap();
-        if let IOResult::Done(merged1) = result1 {
+        let (rowid_of_2, all_first_rowids) = if let IOResult::Done(merged1) = result1 {
             // Should have 4 unique values (1, 2, 3, 4)
             // But 6 total entries (3 from left + 3 from right)
             assert_eq!(merged1.len(), 6);
@@ -3890,9 +3890,16 @@ mod tests {
                 4,
                 "Should have 4 unique rowids for 4 unique values"
             );
+            let rowid_of_2 = merged1
+                .changes
+                .iter()
+                .find(|(row, _)| row.values[..] == [Value::from_i64(2)])
+                .map(|(row, _)| row.rowid)
+                .unwrap();
+            (rowid_of_2, unique_rowids)
         } else {
             panic!("Expected Done result");
-        }
+        };
 
         // Second operation: insert value 2 again from left, and value 5 from right
         let mut left_delta2 = Delta::new();
@@ -3911,14 +3918,13 @@ mod tests {
             let has_existing_rowid = merged2
                 .changes
                 .iter()
-                .any(|(row, _)| row.values == vec![Value::from_i64(2)] && row.rowid <= 4);
+                .any(|(row, _)| row.values[..] == [Value::from_i64(2)] && row.rowid == rowid_of_2);
             assert!(has_existing_rowid, "Value 2 should reuse existing rowid");
 
-            // Check that value 5 got a new rowid
-            let has_new_rowid = merged2
-                .changes
-                .iter()
-                .any(|(row, _)| row.values == vec![Value::from_i64(5)] && row.rowid > 4);
+            // Check that value 5 got a rowid distinct from every earlier one
+            let has_new_rowid = merged2.changes.iter().any(|(row, _)| {
+                row.values[..] == [Value::from_i64(5)] && !all_first_rowids.contains(&row.rowid)
+            });
             assert!(has_new_rowid, "Value 5 should get a new rowid");
         } else {
             panic!("Expected Done result");
@@ -3992,7 +3998,7 @@ mod tests {
             merged2
                 .changes
                 .iter()
-                .find(|(row, _)| row.values == vec![Value::from_i64(2001)])
+                .find(|(row, _)| row.values[..] == [Value::from_i64(2001)])
                 .map(|(row, _)| row.rowid)
                 .unwrap()
         } else {
@@ -4078,7 +4084,7 @@ mod tests {
             merged1
                 .changes
                 .iter()
-                .find(|(row, _)| row.values == vec![Value::from_i64(100)])
+                .find(|(row, _)| row.values[..] == [Value::from_i64(100)])
                 .map(|(row, _)| row.rowid)
                 .unwrap()
         } else {
